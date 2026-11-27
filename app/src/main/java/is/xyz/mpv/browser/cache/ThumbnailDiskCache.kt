@@ -32,6 +32,11 @@ class ThumbnailDiskCache(
         cacheDir.mkdirs()
     }
 
+    fun contains(key: String): Boolean = synchronized(lock) {
+        val file = fileForKey(key)
+        file.isFile && file.length() > 0L
+    }
+
     fun get(key: String): ByteArray? = synchronized(lock) {
         val file = fileForKey(key)
         if (!file.isFile || file.length() <= 0L) return null

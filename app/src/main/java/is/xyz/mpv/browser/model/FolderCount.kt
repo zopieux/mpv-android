@@ -4,7 +4,10 @@ data class FolderCount(
     val fileCount: Int,
     val folderCount: Int,
     val truncated: Boolean,
-)
+) {
+    val isUseless: Boolean
+        get() = !truncated && fileCount == 0
+}
 
 object FolderCountFormatter {
     fun format(count: FolderCount): String {

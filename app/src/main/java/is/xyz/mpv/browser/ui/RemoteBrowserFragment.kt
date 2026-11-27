@@ -1,16 +1,25 @@
 package `is`.xyz.mpv.browser.ui
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.text.TextUtils
+import android.text.format.Formatter
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -19,17 +28,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.widget.TooltipCompat
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import `is`.xyz.mpv.MPVActivity
 import `is`.xyz.mpv.R
 import `is`.xyz.mpv.Utils
 import `is`.xyz.mpv.browser.BrowserServices
+import `is`.xyz.mpv.browser.local.LocalStoragePermissions
 import `is`.xyz.mpv.browser.model.BrowseItem
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.BrowseSorter
+import `is`.xyz.mpv.browser.model.FastJumpEntry
 import `is`.xyz.mpv.browser.model.FastJumpIndex
 import `is`.xyz.mpv.browser.model.FolderCount
 import `is`.xyz.mpv.browser.model.ItemKind
@@ -39,19 +52,31 @@ import `is`.xyz.mpv.browser.model.RemoteServer
 import `is`.xyz.mpv.browser.model.SortField
 import `is`.xyz.mpv.browser.model.SortOrder
 import `is`.xyz.mpv.browser.model.SortSpec
+import `is`.xyz.mpv.browser.model.ThumbnailRef
+import `is`.xyz.mpv.browser.prefs.BrowserUiMode
+import `is`.xyz.mpv.browser.prefs.BrowserUiModeResolver
 import `is`.xyz.mpv.browser.prefs.LayoutMode
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbAuthException
+import `is`.xyz.mpv.databinding.DialogFilePreviewBinding
 import `is`.xyz.mpv.databinding.DialogSmbAuthBinding
 import `is`.xyz.mpv.databinding.FragmentRemoteBrowserBinding
+import `is`.xyz.mpv.databinding.FragmentRemoteBrowserPhoneBinding
 import `is`.xyz.mpv.preferences.PreferenceActivity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
+class RemoteBrowserFragment : Fragment() {
     private enum class PendingFocusMode {
         NONE,
         FIRST_OR_SAVED,
@@ -63,10 +88,31 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         data class FastJump(val label: String) : RailFocusTarget()
     }
 
-    private lateinit var binding: FragmentRemoteBrowserBinding
+    private class CommonViews(
+        val root: View,
+        val breadcrumbRecycler: RecyclerView,
+        val sortIndicatorView: TextView,
+        val progressBar: ProgressBar,
+        val contentRecycler: BrowserRecyclerView,
+        val fastScrollHud: TextView,
+        val emptyState: LinearLayout,
+        val emptyText: TextView,
+        val emptyRetryBtn: Button,
+        val layoutToggleBtn: ImageButton,
+        val sortBtn: ImageButton,
+    )
+
+    private var uiMode: BrowserUiMode = BrowserUiMode.TV
+    private var tvBinding: FragmentRemoteBrowserBinding? = null
+    private var phoneBinding: FragmentRemoteBrowserPhoneBinding? = null
+    private lateinit var views: CommonViews
+
     private lateinit var breadcrumbAdapter: BreadcrumbAdapter
     private lateinit var itemAdapter: BrowseItemAdapter
     private lateinit var playerLauncher: ActivityResultLauncher<Intent>
+    private lateinit var storagePermissionLauncher: ActivityResultLauncher<Array<String>>
+    private lateinit var allFilesPermissionLauncher: ActivityResultLauncher<Intent>
+    private var pendingPermissionLocation: BrowseLocation.LocalFolder? = null
 
     private val breadcrumb = mutableListOf<BrowseLocation>(BrowseLocation.Root)
     private var rawItems: List<BrowseItem> = emptyList()
@@ -79,8 +125,20 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     private var lastFastJumpMaxSlots: Int = -1
     private var lastFocusedRailTarget: RailFocusTarget = RailFocusTarget.Action(R.id.sortBtn)
     private val fastJumpViewsByLabel = LinkedHashMap<String, View>()
-    private val hideHudRunnable = Runnable { if (isAdded) binding.fastScrollHud.isVisible = false }
+    private var phoneFastJumpEntries: List<FastJumpEntry> = emptyList()
+    private val hideHudRunnable = Runnable { if (isAdded) views.fastScrollHud.isVisible = false }
     private var folderLoadGeneration: Long = 0L
+
+    private var searchActive: Boolean = false
+    private var searchQuery: String = ""
+    private var searchRecurse: Boolean = false
+    private var recursiveScanJob: Job? = null
+    private var recursiveScanLocationKey: String? = null
+    private var recursiveEntries: List<SearchableEntry> = emptyList()
+    private var recursiveScanInProgress: Boolean = false
+    private var recursiveScanTruncated: Boolean = false
+    private val searchEntryAncestorsByItemId = HashMap<String, List<BrowseLocation>>()
+
     private val folderCountListener: (String, FolderCount) -> Unit = { pathKey, _ ->
         if (isAdded) {
             itemAdapter.notifyFolderCountUpdated(pathKey)
@@ -93,23 +151,72 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         super.onCreate(savedInstanceState)
         BrowserServices.init(requireContext())
         playerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            // Re-apply sort/UI cleanly on return from player.
             refreshDisplayedSort()
+        }
+        storagePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            onLocalStoragePermissionResult()
+        }
+        allFilesPermissionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            onLocalStoragePermissionResult()
+        }
+    }
+
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?,
+    ): View {
+        uiMode = BrowserUiModeResolver.resolve(requireContext())
+        return if (uiMode == BrowserUiMode.PHONE) {
+            val pb = FragmentRemoteBrowserPhoneBinding.inflate(inflater, container, false)
+            phoneBinding = pb
+            tvBinding = null
+            views = CommonViews(
+                root = pb.root,
+                breadcrumbRecycler = pb.breadcrumbRecycler,
+                sortIndicatorView = pb.sortIndicatorView,
+                progressBar = pb.progressBar,
+                contentRecycler = pb.contentRecycler,
+                fastScrollHud = pb.fastScrollHud,
+                emptyState = pb.emptyState,
+                emptyText = pb.emptyText,
+                emptyRetryBtn = pb.emptyRetryBtn,
+                layoutToggleBtn = pb.layoutToggleBtn,
+                sortBtn = pb.sortBtn,
+            )
+            pb.root
+        } else {
+            val tb = FragmentRemoteBrowserBinding.inflate(inflater, container, false)
+            tvBinding = tb
+            phoneBinding = null
+            views = CommonViews(
+                root = tb.root,
+                breadcrumbRecycler = tb.breadcrumbRecycler,
+                sortIndicatorView = tb.sortIndicatorView,
+                progressBar = tb.progressBar,
+                contentRecycler = tb.contentRecycler,
+                fastScrollHud = tb.fastScrollHud,
+                emptyState = tb.emptyState,
+                emptyText = tb.emptyText,
+                emptyRetryBtn = tb.emptyRetryBtn,
+                layoutToggleBtn = tb.layoutToggleBtn,
+                sortBtn = tb.sortBtn,
+            )
+            tb.root
         }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding = FragmentRemoteBrowserBinding.bind(view)
-        Utils.handleInsetsAsPadding(binding.root)
+        Utils.handleInsetsAsPadding(views.root)
 
         breadcrumbAdapter = BreadcrumbAdapter(
             onCrumbClick = { idx -> navigateToCrumb(idx) },
-            onMoveDownToContent = { focusFileNavigator() },
-            onMoveRightToRightBar = { focusRightBar() },
+            onMoveDownToContent = { if (uiMode == BrowserUiMode.TV) focusFileNavigator() else false },
+            onMoveRightToRightBar = { if (uiMode == BrowserUiMode.TV) focusRightBar() else false },
         )
-        binding.breadcrumbRecycler.layoutManager =
+        views.breadcrumbRecycler.layoutManager =
             LinearLayoutManager(requireContext(), LinearLayoutManager.HORIZONTAL, false)
-        binding.breadcrumbRecycler.adapter = breadcrumbAdapter
+        views.breadcrumbRecycler.adapter = breadcrumbAdapter
 
         itemAdapter = BrowseItemAdapter(
             thumbnailLoader = BrowserServices.thumbnailLoader,
@@ -118,21 +225,36 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             onItemFocused = { pos, item ->
                 lastFocusedContentPos = pos
                 savedFocusItemIdByPath[currentLocation().pathKey] = item.id
+                if (uiMode == BrowserUiMode.TV && item.kind == ItemKind.VIDEO) {
+                    BrowserServices.videoPreviewLoader.prioritize(item.id)
+                }
             },
+            onItemLongClick = if (uiMode == BrowserUiMode.PHONE) {
+                { item ->
+                    if (!item.isContainer) {
+                        showFilePreviewModal(item)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                null
+            },
+            enablePreviewCycling = uiMode == BrowserUiMode.TV,
         )
         BrowserServices.folderCountLoader.addListener(folderCountListener)
-        binding.contentRecycler.adapter = itemAdapter
-        binding.contentRecycler.onExitToRightBar = { focusRightBar() }
-        binding.contentRecycler.onExitToBreadcrumbs = { focusBreadcrumbBar() }
-        binding.contentRecycler.onFastScrollStep = { pos, total, accelerated ->
-            if (accelerated && pos in displayedItems.indices) {
-                showFastScrollHud(pos, total)
-            }
+        views.contentRecycler.adapter = itemAdapter
+
+        if (uiMode == BrowserUiMode.TV) {
+            setupTvChrome(tvBinding!!)
+        } else {
+            setupPhoneChrome(phoneBinding!!)
         }
-        binding.contentRecycler.onFastScrollEnd = { scheduleHideFastScrollHud() }
+
         applyLayoutMode(BrowserServices.browserPrefs.getLayoutMode())
 
-        binding.layoutToggleBtn.setOnClickListener {
+        views.layoutToggleBtn.setOnClickListener {
             val next = if (BrowserServices.browserPrefs.getLayoutMode() == LayoutMode.GRID) {
                 LayoutMode.LIST
             } else {
@@ -141,17 +263,45 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             BrowserServices.browserPrefs.setLayoutMode(next)
             applyLayoutMode(next)
         }
-
-        binding.sortBtn.setOnClickListener { showSortDialog() }
-        binding.refreshBtn.setOnClickListener {
-            pendingFocusMode = PendingFocusMode.KEEP_CURRENT
-            refreshCurrentLocation()
-        }
-        binding.emptyRetryBtn.setOnClickListener {
+        views.sortBtn.setOnClickListener { showSortDialog() }
+        views.emptyRetryBtn.setOnClickListener {
             pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
             refreshCurrentLocation()
         }
-        binding.emptyRetryBtn.setOnKeyListener { _, keyCode, event ->
+
+        backCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (searchActive) {
+                    closeSearch()
+                } else if (breadcrumb.size > 1) {
+                    navigateToCrumb(breadcrumb.lastIndex - 1)
+                }
+            }
+        }
+        requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, backCallback)
+
+        loadCurrentLocation(forceRefresh = false)
+    }
+
+    private fun setupTvChrome(tb: FragmentRemoteBrowserBinding) {
+        views.contentRecycler.onExitToRightBar = { focusRightBar() }
+        views.contentRecycler.onExitToBreadcrumbs = { focusBreadcrumbBar() }
+        views.contentRecycler.onFastScrollStep = { pos, total, accelerated ->
+            if (accelerated && pos in displayedItems.indices) {
+                showFastScrollHud(pos, total)
+            }
+        }
+        views.contentRecycler.onFastScrollEnd = { scheduleHideFastScrollHud() }
+
+        tb.refreshBtn.setOnClickListener {
+            pendingFocusMode = PendingFocusMode.KEEP_CURRENT
+            refreshCurrentLocation()
+        }
+        tb.openUrlBtn.setOnClickListener { showOpenUrlDialog() }
+        tb.settingsBtn.setOnClickListener {
+            startActivity(Intent(requireContext(), PreferenceActivity::class.java))
+        }
+        tb.emptyRetryBtn.setOnKeyListener { _, keyCode, event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
@@ -163,14 +313,10 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
                 else -> false
             }
         }
-        binding.openUrlBtn.setOnClickListener { showOpenUrlDialog() }
-        binding.settingsBtn.setOnClickListener {
-            startActivity(Intent(requireContext(), PreferenceActivity::class.java))
-        }
 
         wireRightRailFocus(emptyList())
         bindRightRailTooltips()
-        binding.fastJumpContainer.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+        tb.fastJumpContainer.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             val minSlotPx = dpToPx(22).coerceAtLeast(1)
             val maxSlots = ((bottom - top).coerceAtLeast(0)) / minSlotPx
             if (maxSlots != lastFastJumpMaxSlots) {
@@ -178,27 +324,234 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
                 rebuildFastJumpRail()
             }
         }
+    }
 
-        backCallback = object : OnBackPressedCallback(false) {
-            override fun handleOnBackPressed() {
-                if (breadcrumb.size > 1) {
-                    navigateToCrumb(breadcrumb.lastIndex - 1)
+    private fun setupPhoneChrome(pb: FragmentRemoteBrowserPhoneBinding) {
+        val tooltipButtons = listOf(
+            pb.upBtn,
+            pb.searchBtn,
+            pb.sortBtn,
+            pb.layoutToggleBtn,
+            pb.overflowBtn,
+            pb.searchCloseBtn,
+            pb.searchClearBtn,
+        )
+        for (btn in tooltipButtons) {
+            TooltipCompat.setTooltipText(btn, btn.contentDescription)
+        }
+        TooltipCompat.setTooltipText(pb.searchRecurseToggle, getString(R.string.browser_search_subfolders))
+
+        pb.upBtn.setOnClickListener {
+            if (breadcrumb.size > 1) {
+                navigateToCrumb(breadcrumb.lastIndex - 1)
+            }
+        }
+        pb.sortIndicatorView.setOnClickListener { showSortDialog() }
+        pb.searchBtn.setOnClickListener { openSearch() }
+        pb.overflowBtn.setOnClickListener { showPhoneOverflowMenu(it) }
+
+        pb.searchCloseBtn.setOnClickListener { closeSearch() }
+        pb.searchClearBtn.setOnClickListener {
+            pb.searchInput.setText("")
+            pb.searchInput.requestFocus()
+        }
+        pb.searchInput.doAfterTextChanged { editable ->
+            val next = editable?.toString().orEmpty()
+            pb.searchClearBtn.isVisible = next.isNotEmpty()
+            if (next != searchQuery) {
+                searchQuery = next
+                if (searchActive) {
+                    refreshDisplayedSort()
                 }
             }
         }
-        requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, backCallback)
+        pb.searchRecurseToggle.isSelected = false
+        pb.searchRecurseToggle.setOnClickListener {
+            searchRecurse = !searchRecurse
+            pb.searchRecurseToggle.isSelected = searchRecurse
+            if (searchRecurse) {
+                startRecursiveScanIfNeeded()
+            } else {
+                recursiveScanJob?.cancel()
+                recursiveScanInProgress = false
+                refreshDisplayedSort()
+            }
+        }
 
-        loadCurrentLocation(forceRefresh = false)
+        pb.phoneFastJumpRail.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            val minSlotPx = dpToPx(18).coerceAtLeast(1)
+            val maxSlots = ((bottom - top).coerceAtLeast(0)) / minSlotPx
+            if (maxSlots != lastFastJumpMaxSlots) {
+                lastFastJumpMaxSlots = maxSlots
+                rebuildFastJumpRail()
+            }
+        }
+        pb.phoneFastJumpRail.setOnTouchListener { v, event ->
+            val entries = phoneFastJumpEntries
+            if (entries.isEmpty() || v.height <= 0) return@setOnTouchListener false
+            when (event.action) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    val fraction = (event.y / v.height.toFloat()).coerceIn(0f, 0.9999f)
+                    val idx = (fraction * entries.size).toInt().coerceIn(0, entries.lastIndex)
+                    val entry = entries[idx]
+                    lastFocusedContentPos = entry.targetIndex
+                    views.contentRecycler.scrollToPositionAligned(entry.targetIndex)
+                    showFastScrollHud(entry.targetIndex, displayedItems.size)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    scheduleHideFastScrollHud()
+                    v.performClick()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showPhoneOverflowMenu(anchor: View) {
+        val popup = PopupMenu(requireContext(), anchor)
+        popup.menu.add(0, MENU_REFRESH, 0, R.string.browser_refresh)
+        popup.menu.add(0, MENU_OPEN_URL, 1, R.string.action_open_url)
+        popup.menu.add(0, MENU_SETTINGS, 2, R.string.action_settings)
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_REFRESH -> {
+                    pendingFocusMode = PendingFocusMode.KEEP_CURRENT
+                    refreshCurrentLocation()
+                    true
+                }
+                MENU_OPEN_URL -> {
+                    showOpenUrlDialog()
+                    true
+                }
+                MENU_SETTINGS -> {
+                    startActivity(Intent(requireContext(), PreferenceActivity::class.java))
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun openSearch() {
+        val pb = phoneBinding ?: return
+        if (searchActive) return
+        searchActive = true
+        searchQuery = ""
+        searchRecurse = false
+        pb.searchRecurseToggle.isSelected = false
+        pb.searchInput.setText("")
+        pb.searchClearBtn.isVisible = false
+        pb.phoneToolbar.isVisible = false
+        pb.breadcrumbStrip.isVisible = false
+        pb.searchBar.isVisible = true
+        pb.searchStatusBar.isVisible = true
+        updateBackCallbackEnabled()
+        refreshDisplayedSort()
+
+        pb.searchInput.requestFocus()
+        pb.searchInput.post {
+            if (!isAdded) return@post
+            val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(pb.searchInput, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun closeSearch() {
+        val pb = phoneBinding ?: return
+        if (!searchActive) return
+        searchActive = false
+        searchQuery = ""
+        searchRecurse = false
+        recursiveScanJob?.cancel()
+        recursiveScanInProgress = false
+        pb.searchRecurseToggle.isSelected = false
+        pb.searchInput.setText("")
+        pb.searchBar.isVisible = false
+        pb.searchStatusBar.isVisible = false
+        pb.phoneToolbar.isVisible = true
+        pb.breadcrumbStrip.isVisible = true
+        hideSoftKeyboard(pb.searchInput)
+        updateBackCallbackEnabled()
+        refreshDisplayedSort()
+    }
+
+    private fun hideSoftKeyboard(target: View) {
+        val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(target.windowToken, 0)
+    }
+
+    private fun startRecursiveScanIfNeeded() {
+        val loc = currentLocation()
+        if (recursiveScanLocationKey == loc.pathKey && recursiveEntries.isNotEmpty() && !recursiveScanInProgress) {
+            refreshDisplayedSort()
+            return
+        }
+        recursiveScanJob?.cancel()
+        recursiveScanLocationKey = loc.pathKey
+        recursiveEntries = rawItems.map { SearchableEntry(it) }
+        recursiveScanTruncated = false
+        recursiveScanInProgress = true
+        refreshDisplayedSort()
+
+        recursiveScanJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                BrowserServices.directorySearchEngine.scanSubtree(loc, rawItems).collect { snapshot ->
+                    if (!isAdded || loc.pathKey != currentLocation().pathKey) return@collect
+                    recursiveEntries = snapshot.entries
+                    recursiveScanInProgress = snapshot.inProgress
+                    recursiveScanTruncated = snapshot.truncated
+                    if (searchActive && searchRecurse) {
+                        refreshDisplayedSort()
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                if (isAdded && loc.pathKey == currentLocation().pathKey) {
+                    recursiveScanInProgress = false
+                    if (searchActive && searchRecurse) {
+                        refreshDisplayedSort()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun clearRecursiveScanCache() {
+        recursiveScanJob?.cancel()
+        recursiveScanLocationKey = null
+        recursiveEntries = emptyList()
+        recursiveScanInProgress = false
+        recursiveScanTruncated = false
+        searchEntryAncestorsByItemId.clear()
+    }
+
+    private fun updateBackCallbackEnabled() {
+        if (::backCallback.isInitialized) {
+            backCallback.isEnabled = searchActive || breadcrumb.size > 1
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        val resolvedMode = BrowserUiModeResolver.resolve(requireContext())
+        if (resolvedMode != uiMode) {
+            requireActivity().recreate()
+            return
+        }
         refreshDisplayedSort()
-        itemAdapter.requestVisibleFolderCounts(binding.contentRecycler)
+        itemAdapter.requestVisibleFolderCounts(views.contentRecycler)
+        if (uiMode == BrowserUiMode.TV && displayedItems.isNotEmpty()) {
+            BrowserServices.videoPreviewLoader.setFolderItems(displayedItems)
+        }
     }
 
     override fun onPause() {
         BrowserServices.folderCountLoader.cancelPending()
+        BrowserServices.videoPreviewLoader.cancelPending()
         super.onPause()
     }
 
@@ -206,27 +559,41 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         BrowserServices.folderCountLoader.removeListener(folderCountListener)
         BrowserServices.folderCountLoader.cancelPending()
         BrowserServices.folderCountLoader.setFolderLoadActive(false)
-        binding.fastScrollHud.removeCallbacks(hideHudRunnable)
-        binding.contentRecycler.clearHoldState()
+        BrowserServices.videoPreviewLoader.cancelPending()
+        BrowserServices.videoPreviewLoader.setFolderLoadActive(false)
+        recursiveScanJob?.cancel()
+        views.fastScrollHud.removeCallbacks(hideHudRunnable)
+        views.contentRecycler.clearHoldState()
+        tvBinding = null
+        phoneBinding = null
         super.onDestroyView()
+    }
+
+    private fun setFolderLoadActive(active: Boolean) {
+        BrowserServices.folderCountLoader.setFolderLoadActive(active)
+        BrowserServices.videoPreviewLoader.setFolderLoadActive(active)
     }
 
     private fun applyLayoutMode(mode: LayoutMode) {
         itemAdapter.layoutMode = mode
-        binding.layoutToggleBtn.setImageResource(
+        views.layoutToggleBtn.setImageResource(
             if (mode == LayoutMode.GRID) R.drawable.ic_view_list_24 else R.drawable.ic_view_grid_24,
         )
         val desc = getString(
             if (mode == LayoutMode.GRID) R.string.browser_switch_to_list else R.string.browser_switch_to_grid,
         )
-        binding.layoutToggleBtn.contentDescription = desc
-        TooltipCompat.setTooltipText(binding.layoutToggleBtn, desc)
-        if (binding.layoutToggleBtn.hasFocus()) {
-            showRailTooltip(binding.layoutToggleBtn)
+        views.layoutToggleBtn.contentDescription = desc
+        TooltipCompat.setTooltipText(views.layoutToggleBtn, desc)
+        if (uiMode == BrowserUiMode.TV && views.layoutToggleBtn.hasFocus()) {
+            showRailTooltip(views.layoutToggleBtn)
         }
-        binding.contentRecycler.layoutManager = if (mode == LayoutMode.GRID) {
+        views.contentRecycler.layoutManager = if (mode == LayoutMode.GRID) {
             val widthDp = resources.configuration.screenWidthDp
-            val spans = max(2, (widthDp - 64) / 170)
+            val spans = if (uiMode == BrowserUiMode.TV) {
+                max(2, (widthDp - 64) / 170)
+            } else {
+                max(2, widthDp / 160)
+            }
             GridLayoutManager(requireContext(), spans)
         } else {
             LinearLayoutManager(requireContext())
@@ -239,12 +606,19 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
 
     private fun navigateToCrumb(index: Int) {
         if (index < 0 || index >= breadcrumb.size) return
-        binding.contentRecycler.clearHoldState()
+        if (searchActive) {
+            closeSearch()
+        }
+        val wasBreadcrumbFocused = uiMode == BrowserUiMode.TV && views.breadcrumbRecycler.hasFocus()
+        views.contentRecycler.clearHoldState()
         pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
         while (breadcrumb.size - 1 > index) {
             breadcrumb.removeAt(breadcrumb.lastIndex)
         }
         loadCurrentLocation(forceRefresh = false)
+        if (wasBreadcrumbFocused) {
+            focusBreadcrumbBar()
+        }
     }
 
     private fun refreshCurrentLocation() {
@@ -256,6 +630,7 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             BrowserServices.directoryCache.invalidateSubtree(loc.pathKey)
         }
         BrowserServices.folderCountLoader.invalidateRelated(loc.pathKey)
+        clearRecursiveScanCache()
         val refs = (rawItems + cachedItems.orEmpty()).flatMap { it.allThumbnailRefs() }.distinct()
         BrowserServices.thumbnailLoader.invalidateRefs(refs)
         loadCurrentLocation(forceRefresh = true)
@@ -263,14 +638,20 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
 
     private fun loadCurrentLocation(forceRefresh: Boolean) {
         activeLoadJob?.cancel()
+        clearRecursiveScanCache()
         BrowserServices.thumbnailLoader.cancelPending()
         BrowserServices.folderCountLoader.cancelPending()
-        binding.contentRecycler.clearHoldState()
-        binding.fastScrollHud.removeCallbacks(hideHudRunnable)
-        binding.fastScrollHud.isVisible = false
-        backCallback.isEnabled = breadcrumb.size > 1
+        BrowserServices.videoPreviewLoader.cancelPending()
+        views.contentRecycler.clearHoldState()
+        views.fastScrollHud.removeCallbacks(hideHudRunnable)
+        views.fastScrollHud.isVisible = false
+        updateBackCallbackEnabled()
         breadcrumbAdapter.submitList(breadcrumb)
-        binding.breadcrumbRecycler.scrollToPosition(breadcrumb.lastIndex)
+        views.breadcrumbRecycler.scrollToPosition(breadcrumb.lastIndex)
+        phoneBinding?.let { pb ->
+            pb.upBtn.isVisible = breadcrumb.size > 1
+            pb.toolbarTitle.text = currentLocation().label
+        }
 
         val loc = currentLocation()
         if (loc is BrowseLocation.Root) {
@@ -282,73 +663,108 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             val cached = BrowserServices.directoryCache.getFolder(loc.pathKey)
             if (cached != null) {
                 folderLoadGeneration++
-                BrowserServices.folderCountLoader.setFolderLoadActive(false)
-                binding.progressBar.isVisible = false
+                setFolderLoadActive(false)
+                views.progressBar.isVisible = false
                 rawItems = cached
                 refreshDisplayedSort()
                 return
             }
         }
 
-        binding.progressBar.isVisible = true
-        binding.emptyState.isVisible = false
+        views.progressBar.isVisible = true
+        views.emptyState.isVisible = false
+        rawItems = emptyList()
+        displayedItems = emptyList()
+        itemAdapter.submitList(emptyList())
+        rebuildFastJumpRail()
         val loadGen = ++folderLoadGeneration
-        BrowserServices.folderCountLoader.setFolderLoadActive(true)
+        setFolderLoadActive(true)
         activeLoadJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
-                loadFolderFromNetwork(loc, explicitCreds = null, isRetryAfterPrompt = false)
+                loadFolderFromNetwork(loc, explicitCreds = null, isRetryAfterPrompt = false, loadGen = loadGen)
             } finally {
                 if (folderLoadGeneration == loadGen) {
-                    BrowserServices.folderCountLoader.setFolderLoadActive(false)
+                    setFolderLoadActive(false)
                 }
             }
         }
     }
 
     private fun loadRootServers(forceRefresh: Boolean) {
+        val localRoots = BrowserServices.localFileClient.discoverRoots(requireContext())
         if (!forceRefresh) {
             val cached = BrowserServices.directoryCache.getServers()
             if (cached != null) {
                 folderLoadGeneration++
-                BrowserServices.folderCountLoader.setFolderLoadActive(false)
-                binding.progressBar.isVisible = false
-                rawItems = cached.map(::serverToBrowseItem)
+                setFolderLoadActive(false)
+                views.progressBar.isVisible = false
+                rawItems = localRoots + cached.map(::serverToBrowseItem)
                 refreshDisplayedSort()
                 return
             }
         }
 
-        binding.progressBar.isVisible = true
-        binding.emptyState.isVisible = false
-        rawItems = emptyList()
+        views.progressBar.isVisible = true
+        views.emptyState.isVisible = false
+        rawItems = localRoots
         refreshDisplayedSort()
 
         val discovery = BrowserServices.createDiscoveryManager(requireContext())
         val loadGen = ++folderLoadGeneration
-        BrowserServices.folderCountLoader.setFolderLoadActive(true)
+        setFolderLoadActive(true)
         activeLoadJob = viewLifecycleOwner.lifecycleScope.launch {
             var latestServers: List<RemoteServer> = emptyList()
             try {
                 discovery.discover().collect { snapshot ->
+                    if (!isAdded || folderLoadGeneration != loadGen || currentLocation() !is BrowseLocation.Root) {
+                        return@collect
+                    }
                     latestServers = snapshot
-                    rawItems = snapshot.map(::serverToBrowseItem)
+                    rawItems = localRoots + snapshot.map(::serverToBrowseItem)
                     refreshDisplayedSort()
                 }
                 BrowserServices.directoryCache.putServers(latestServers)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                Toast.makeText(
-                    requireContext(),
-                    getString(R.string.browser_error_load, t.localizedMessage ?: t.javaClass.simpleName),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            } finally {
-                binding.progressBar.isVisible = false
-                if (folderLoadGeneration == loadGen) {
-                    BrowserServices.folderCountLoader.setFolderLoadActive(false)
+                if (isAdded && folderLoadGeneration == loadGen && currentLocation() is BrowseLocation.Root) {
+                    Toast.makeText(
+                        requireContext(),
+                        getString(R.string.browser_error_load, t.localizedMessage ?: t.javaClass.simpleName),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
-                refreshDisplayedSort()
+            } finally {
+                if (isAdded && folderLoadGeneration == loadGen && currentLocation() is BrowseLocation.Root) {
+                    views.progressBar.isVisible = false
+                    setFolderLoadActive(false)
+                    refreshDisplayedSort()
+                }
+            }
+        }
+    }
+
+    private fun requestLocalStoragePermission(loc: BrowseLocation.LocalFolder) {
+        pendingPermissionLocation = loc
+        if (LocalStoragePermissions.usesAllFilesAccess()) {
+            allFilesPermissionLauncher.launch(LocalStoragePermissions.buildAllFilesAccessIntent(requireContext()))
+        } else {
+            storagePermissionLauncher.launch(LocalStoragePermissions.runtimePermissionsToRequest())
+        }
+    }
+
+    private fun onLocalStoragePermissionResult() {
+        val pending = pendingPermissionLocation
+        pendingPermissionLocation = null
+        if (!isAdded || pending == null) return
+        if (LocalStoragePermissions.hasPermission(requireContext())) {
+            if (currentLocation() == pending) {
+                loadCurrentLocation(forceRefresh = true)
+            }
+        } else {
+            Toast.makeText(requireContext(), R.string.browser_storage_permission_denied, Toast.LENGTH_LONG).show()
+            if (breadcrumb.size > 1 && currentLocation() == pending) {
+                navigateToCrumb(breadcrumb.lastIndex - 1)
             }
         }
     }
@@ -357,15 +773,28 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         loc: BrowseLocation,
         explicitCreds: SmbCredentials?,
         isRetryAfterPrompt: Boolean,
+        loadGen: Long,
     ) {
         try {
             val items = when (loc) {
+                is BrowseLocation.LocalFolder -> {
+                    if (!LocalStoragePermissions.hasPermission(requireContext())) {
+                        if (isAdded && folderLoadGeneration == loadGen && currentLocation() == loc) {
+                            views.progressBar.isVisible = false
+                            requestLocalStoragePermission(loc)
+                        }
+                        return
+                    }
+                    BrowserServices.localFileClient.listDirectory(loc)
+                }
                 is BrowseLocation.UpnpFolder -> BrowserServices.upnpClient.browse(loc)
                 is BrowseLocation.SmbServer -> {
                     val creds = explicitCreds ?: BrowserServices.smbCredentialStore.get(loc.server)
                     if (creds == null) {
-                        binding.progressBar.isVisible = false
-                        promptSmbCredentials(loc, previousCreds = null, authFailed = false)
+                        if (isAdded && folderLoadGeneration == loadGen && currentLocation() == loc) {
+                            views.progressBar.isVisible = false
+                            promptSmbCredentials(loc, previousCreds = null, authFailed = false)
+                        }
                         return
                     }
                     val shares = BrowserServices.smbClient.listShares(loc.server, creds)
@@ -377,8 +806,10 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
                 is BrowseLocation.SmbFolder -> {
                     val creds = explicitCreds ?: BrowserServices.smbCredentialStore.get(loc.server)
                     if (creds == null) {
-                        binding.progressBar.isVisible = false
-                        promptSmbCredentials(loc, previousCreds = null, authFailed = false)
+                        if (isAdded && folderLoadGeneration == loadGen && currentLocation() == loc) {
+                            views.progressBar.isVisible = false
+                            promptSmbCredentials(loc, previousCreds = null, authFailed = false)
+                        }
                         return
                     }
                     val entries = BrowserServices.smbClient.listDirectory(loc, creds)
@@ -391,18 +822,21 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             }
 
             BrowserServices.directoryCache.putFolder(loc.pathKey, items)
+            if (!isAdded || folderLoadGeneration != loadGen || currentLocation() != loc) return
             rawItems = items
-            binding.progressBar.isVisible = false
+            views.progressBar.isVisible = false
             refreshDisplayedSort()
         } catch (ce: CancellationException) {
             throw ce
         } catch (auth: SmbAuthException) {
-            binding.progressBar.isVisible = false
+            if (!isAdded || folderLoadGeneration != loadGen || currentLocation() != loc) return
+            views.progressBar.isVisible = false
             val server = smbServerOf(loc) ?: return
             val failedCreds = explicitCreds ?: BrowserServices.smbCredentialStore.get(server)
             promptSmbCredentials(loc, previousCreds = failedCreds, authFailed = true)
         } catch (t: Throwable) {
-            binding.progressBar.isVisible = false
+            if (!isAdded || folderLoadGeneration != loadGen || currentLocation() != loc) return
+            views.progressBar.isVisible = false
             rawItems = emptyList()
             refreshDisplayedSort()
             Toast.makeText(
@@ -453,15 +887,15 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
                         isGuest = false,
                     )
                 }
-                binding.progressBar.isVisible = true
+                views.progressBar.isVisible = true
                 val loadGen = ++folderLoadGeneration
-                BrowserServices.folderCountLoader.setFolderLoadActive(true)
+                setFolderLoadActive(true)
                 activeLoadJob = viewLifecycleOwner.lifecycleScope.launch {
                     try {
-                        loadFolderFromNetwork(loc, explicitCreds = creds, isRetryAfterPrompt = true)
+                        loadFolderFromNetwork(loc, explicitCreds = creds, isRetryAfterPrompt = true, loadGen = loadGen)
                     } finally {
                         if (folderLoadGeneration == loadGen) {
-                            BrowserServices.folderCountLoader.setFolderLoadActive(false)
+                            setFolderLoadActive(false)
                         }
                     }
                 }
@@ -480,10 +914,21 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     private fun onBrowseItemClicked(item: BrowseItem) {
         val child = item.childLocation
         if (child != null) {
+            val ancestors = searchEntryAncestorsByItemId[item.id].orEmpty()
+            if (searchActive) {
+                closeSearch()
+            }
             savedFocusItemIdByPath[currentLocation().pathKey] = item.id
-            binding.contentRecycler.clearHoldState()
+            views.contentRecycler.clearHoldState()
             pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
-            breadcrumb += child
+            for (ancestor in ancestors) {
+                if (breadcrumb.lastOrNull()?.pathKey != ancestor.pathKey) {
+                    breadcrumb += ancestor
+                }
+            }
+            if (breadcrumb.lastOrNull()?.pathKey != child.pathKey) {
+                breadcrumb += child
+            }
             loadCurrentLocation(forceRefresh = false)
             return
         }
@@ -491,6 +936,16 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         val target = item.playbackTarget ?: return
         when (target) {
             is PlaybackTarget.DirectUrl -> launchPlayer(target.url, target.title, emptyList())
+            is PlaybackTarget.LocalFile -> {
+                val intent = Intent(requireContext(), MPVActivity::class.java).apply {
+                    putExtra("filepath", target.path)
+                    putExtra("title", target.title)
+                    if (target.subtitlePaths.isNotEmpty()) {
+                        putExtra("subs", target.subtitlePaths.map { Uri.fromFile(File(it)) }.toTypedArray())
+                    }
+                }
+                playerLauncher.launch(intent)
+            }
             is PlaybackTarget.SmbFile -> {
                 val creds = BrowserServices.smbCredentialStore.get(target.server) ?: SmbCredentials.GUEST
                 val streamUrl = BrowserServices.smbHttpProxy.register(target, creds)
@@ -524,55 +979,89 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     private fun refreshDisplayedSort() {
         if (!isAdded) return
         val resolved = BrowserServices.folderSortStore.resolveSort(breadcrumb)
-        val sorted = BrowseSorter.sort(rawItems, resolved.spec)
         currentSortSpec = resolved.spec
-        displayedItems = sorted
 
         val sortLabel = formatSortSpec(resolved.spec)
-        binding.sortIndicatorView.text = if (resolved.inherited) {
+        views.sortIndicatorView.text = if (resolved.inherited) {
             getString(R.string.browser_sort_inherited, sortLabel)
         } else {
             sortLabel
         }
 
-        val showEmpty = sorted.isEmpty() && !binding.progressBar.isVisible
-        binding.emptyState.isVisible = showEmpty
-        if (showEmpty) {
-            binding.emptyText.setText(
-                if (currentLocation() is BrowseLocation.Root) {
-                    R.string.browser_empty_servers
+        searchEntryAncestorsByItemId.clear()
+        val displayList: List<BrowseItem> = if (searchActive) {
+            val baseEntries = if (searchRecurse) {
+                recursiveEntries
+            } else {
+                BrowseSorter.sort(rawItems, resolved.spec).map { SearchableEntry(it) }
+            }
+            val matched = DirectorySearchEngine.filterAndRank(baseEntries, searchQuery)
+            matched.map { entry ->
+                if (entry.ancestorPath.isNotEmpty()) {
+                    searchEntryAncestorsByItemId[entry.item.id] = entry.ancestorPath
+                }
+                if (entry.relativePath.isNotEmpty()) {
+                    entry.item.copy(subtitle = entry.relativePath)
                 } else {
-                    R.string.browser_empty_folder
+                    entry.item
+                }
+            }
+        } else {
+            BrowseSorter.sort(rawItems, resolved.spec)
+        }
+
+        displayedItems = displayList
+        updateSearchStatusUi(displayList.size)
+
+        val loading = views.progressBar.isVisible || (searchActive && searchRecurse && recursiveScanInProgress)
+        val showEmpty = displayList.isEmpty() && !loading
+        views.emptyState.isVisible = showEmpty
+        if (showEmpty) {
+            views.emptyText.setText(
+                when {
+                    searchActive -> R.string.browser_empty_search
+                    currentLocation() is BrowseLocation.Root -> R.string.browser_empty_servers
+                    else -> R.string.browser_empty_folder
                 },
             )
+            views.emptyRetryBtn.isVisible = !searchActive
         }
 
         rebuildFastJumpRail()
 
+        if (uiMode == BrowserUiMode.TV) {
+            BrowserServices.videoPreviewLoader.setFolderItems(displayList)
+        }
+
         val locKey = currentLocation().pathKey
-        itemAdapter.submitList(sorted) {
+        itemAdapter.submitList(displayList) {
             if (!isAdded || locKey != currentLocation().pathKey) return@submitList
+            if (uiMode != BrowserUiMode.TV) {
+                pendingFocusMode = PendingFocusMode.NONE
+                return@submitList
+            }
             if (pendingFocusMode == PendingFocusMode.KEEP_CURRENT) {
-                if (!binding.progressBar.isVisible) {
+                if (!views.progressBar.isVisible) {
                     pendingFocusMode = PendingFocusMode.NONE
                 }
                 return@submitList
             }
             if (pendingFocusMode == PendingFocusMode.FIRST_OR_SAVED) {
-                val userFocusedControls = binding.rightRail.hasFocus() || binding.breadcrumbRecycler.hasFocus()
-                if (sorted.isNotEmpty()) {
+                val tb = tvBinding ?: return@submitList
+                val userFocusedControls = tb.rightRail.hasFocus() || tb.breadcrumbRecycler.hasFocus()
+                if (displayList.isNotEmpty()) {
                     val savedId = savedFocusItemIdByPath[locKey]
-                    val targetPos = savedId?.let { id -> sorted.indexOfFirst { it.id == id } }
+                    val targetPos = savedId?.let { id -> displayList.indexOfFirst { it.id == id } }
                         ?.takeIf { it >= 0 }
                         ?: 0
                     lastFocusedContentPos = targetPos
                     if (!userFocusedControls) {
-                        binding.contentRecycler.scrollToAndFocus(targetPos, alignTop = false)
+                        views.contentRecycler.scrollToAndFocus(targetPos, alignTop = false)
                     }
                     pendingFocusMode = PendingFocusMode.NONE
-                } else if (!binding.progressBar.isVisible) {
-                    if (!userFocusedControls && binding.emptyRetryBtn.isVisible) {
-                        binding.emptyRetryBtn.requestFocus()
+                } else if (!views.progressBar.isVisible) {
+                    if (!userFocusedControls && views.emptyRetryBtn.isVisible) {
+                        views.emptyRetryBtn.requestFocus()
                     }
                     pendingFocusMode = PendingFocusMode.NONE
                 }
@@ -580,13 +1069,28 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         }
     }
 
+    private fun updateSearchStatusUi(matchCount: Int) {
+        val pb = phoneBinding ?: return
+        if (!searchActive) {
+            pb.searchStatusBar.isVisible = false
+            return
+        }
+        pb.searchStatusBar.isVisible = true
+        pb.searchStatusBar.text = when {
+            searchRecurse && recursiveScanInProgress -> getString(R.string.browser_search_scanning, matchCount)
+            searchRecurse && recursiveScanTruncated -> getString(R.string.browser_search_results_partial, matchCount)
+            else -> getString(R.string.browser_search_results, matchCount)
+        }
+    }
+
     private fun focusRightBar(): Boolean {
+        val tb = tvBinding ?: return false
         if (!isAdded) return false
         val targetView = when (val target = lastFocusedRailTarget) {
-            is RailFocusTarget.Action -> rightRailActionButtons().firstOrNull { it.id == target.viewId } ?: binding.sortBtn
+            is RailFocusTarget.Action -> rightRailActionButtons().firstOrNull { it.id == target.viewId } ?: tb.sortBtn
             is RailFocusTarget.FastJump -> fastJumpViewsByLabel[target.label] ?: run {
                 lastFocusedRailTarget = RailFocusTarget.Action(R.id.sortBtn)
-                binding.sortBtn
+                tb.sortBtn
             }
         }
         return targetView.requestFocus()
@@ -594,18 +1098,27 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
 
     private fun focusBreadcrumbBar(): Boolean {
         if (!isAdded || breadcrumb.isEmpty()) return false
-        val targetIndex = breadcrumb.lastIndex
-        binding.breadcrumbRecycler.scrollToPosition(targetIndex)
-        val holder = binding.breadcrumbRecycler.findViewHolderForAdapterPosition(targetIndex)
-        if (holder is BreadcrumbAdapter.Holder) {
-            return holder.binding.crumbLabel.requestFocus()
-        }
-        binding.breadcrumbRecycler.post {
-            if (!isAdded) return@post
-            val deferred = binding.breadcrumbRecycler.findViewHolderForAdapterPosition(targetIndex)
-            if (deferred is BreadcrumbAdapter.Holder) {
-                deferred.binding.crumbLabel.requestFocus()
+        val targetIndex = (breadcrumb.lastIndex - 1).coerceAtLeast(0)
+        views.breadcrumbRecycler.scrollToPosition(breadcrumb.lastIndex)
+        views.breadcrumbRecycler.post {
+            if (!isAdded || targetIndex >= breadcrumb.size) return@post
+            val holder = views.breadcrumbRecycler.findViewHolderForAdapterPosition(targetIndex)
+            if (holder is BreadcrumbAdapter.Holder) {
+                holder.binding.crumbLabel.requestFocus()
+            } else {
+                views.breadcrumbRecycler.scrollToPosition(targetIndex)
+                views.breadcrumbRecycler.post {
+                    if (!isAdded) return@post
+                    val deferred = views.breadcrumbRecycler.findViewHolderForAdapterPosition(targetIndex)
+                    if (deferred is BreadcrumbAdapter.Holder) {
+                        deferred.binding.crumbLabel.requestFocus()
+                    }
+                }
             }
+        }
+        val immediate = views.breadcrumbRecycler.findViewHolderForAdapterPosition(targetIndex)
+        if (immediate is BreadcrumbAdapter.Holder && immediate.binding.crumbLabel.isFocusable) {
+            return immediate.binding.crumbLabel.requestFocus()
         }
         return true
     }
@@ -613,9 +1126,9 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     private fun focusFileNavigator(): Boolean {
         if (!isAdded) return false
         if (displayedItems.isEmpty()) {
-            return binding.emptyRetryBtn.isVisible && binding.emptyRetryBtn.requestFocus()
+            return views.emptyRetryBtn.isVisible && views.emptyRetryBtn.requestFocus()
         }
-        val lm = binding.contentRecycler.layoutManager as? LinearLayoutManager
+        val lm = views.contentRecycler.layoutManager as? LinearLayoutManager
         val target = if (lm != null) {
             val firstVisible = lm.findFirstCompletelyVisibleItemPosition()
                 .takeIf { it >= 0 }
@@ -630,31 +1143,36 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             lastFocusedContentPos.coerceIn(0, displayedItems.lastIndex)
         }
         lastFocusedContentPos = target
-        binding.contentRecycler.scrollToAndFocus(target, alignTop = false)
+        views.contentRecycler.scrollToAndFocus(target, alignTop = false)
         return true
     }
 
     private fun rebuildFastJumpRail() {
         if (!isAdded) return
+        if (uiMode == BrowserUiMode.PHONE) {
+            rebuildPhoneFastJumpRail()
+            return
+        }
+        val tb = tvBinding ?: return
         val maxSlots = lastFastJumpMaxSlots
         val entries = FastJumpIndex.build(displayedItems, currentSortSpec, maxSlots)
-        val hadFastJumpFocus = binding.fastJumpContainer.hasFocus()
+        val hadFastJumpFocus = tb.fastJumpContainer.hasFocus()
         val prevFocusedFastJump = if (hadFastJumpFocus) lastFocusedRailTarget as? RailFocusTarget.FastJump else null
         if (hadFastJumpFocus) {
-            binding.sortBtn.requestFocus()
+            tb.sortBtn.requestFocus()
         }
         fastJumpViewsByLabel.clear()
-        binding.fastJumpContainer.removeAllViews()
+        tb.fastJumpContainer.removeAllViews()
         if (entries.isEmpty()) {
-            binding.fastJumpDivider.isVisible = false
+            tb.fastJumpDivider.isVisible = false
             wireRightRailFocus(emptyList())
             return
         }
 
-        binding.fastJumpDivider.isVisible = true
+        tb.fastJumpDivider.isVisible = true
         val minSlotPx = dpToPx(22).coerceAtLeast(1)
         val maxSlotPx = dpToPx(30).coerceAtLeast(minSlotPx)
-        val availHeight = binding.fastJumpContainer.height.coerceAtLeast(minSlotPx * entries.size)
+        val availHeight = tb.fastJumpContainer.height.coerceAtLeast(minSlotPx * entries.size)
         val slotHeightPx = (availHeight / entries.size).coerceIn(minSlotPx, maxSlotPx)
 
         val createdViews = ArrayList<View>(entries.size)
@@ -684,10 +1202,10 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
                 }
                 setOnClickListener {
                     lastFocusedContentPos = entry.targetIndex
-                    binding.contentRecycler.scrollToPositionAligned(entry.targetIndex)
+                    views.contentRecycler.scrollToPositionAligned(entry.targetIndex)
                 }
             }
-            binding.fastJumpContainer.addView(labelView)
+            tb.fastJumpContainer.addView(labelView)
             fastJumpViewsByLabel[entry.label] = labelView
             createdViews += labelView
         }
@@ -700,13 +1218,51 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         }
     }
 
-    private fun rightRailActionButtons(): List<View> = listOf(
-        binding.sortBtn,
-        binding.refreshBtn,
-        binding.layoutToggleBtn,
-        binding.openUrlBtn,
-        binding.settingsBtn,
-    )
+    private fun rebuildPhoneFastJumpRail() {
+        val pb = phoneBinding ?: return
+        pb.phoneFastJumpRail.removeAllViews()
+        val entries = if (searchActive) {
+            emptyList()
+        } else {
+            FastJumpIndex.build(displayedItems, currentSortSpec, lastFastJumpMaxSlots)
+        }
+        phoneFastJumpEntries = entries
+        val showRail = entries.isNotEmpty()
+        pb.phoneFastJumpRail.isVisible = showRail
+        val basePad = dpToPx(6)
+        val endPad = if (showRail) dpToPx(28) else basePad
+        views.contentRecycler.setPadding(basePad, basePad, endPad, basePad)
+        if (!showRail) return
+
+        for (entry in entries) {
+            val labelView = TextView(requireContext()).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                )
+                gravity = Gravity.CENTER
+                text = entry.label
+                textSize = 9f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(0xCCFFFFFF.toInt())
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            pb.phoneFastJumpRail.addView(labelView)
+        }
+    }
+
+    private fun rightRailActionButtons(): List<View> {
+        val tb = tvBinding ?: return emptyList()
+        return listOf(
+            tb.sortBtn,
+            tb.refreshBtn,
+            tb.layoutToggleBtn,
+            tb.openUrlBtn,
+            tb.settingsBtn,
+        )
+    }
 
     private fun bindRightRailTooltips() {
         for (btn in rightRailActionButtons()) {
@@ -723,10 +1279,11 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     }
 
     private fun showRailTooltip(anchor: View) {
+        val tb = tvBinding ?: return
         if (!isAdded) return
         val label = anchor.contentDescription?.takeIf { it.isNotBlank() } ?: return
-        binding.railTooltip.text = label
-        binding.railTooltip.isVisible = true
+        tb.railTooltip.text = label
+        tb.railTooltip.isVisible = true
         if (anchor.height == 0) {
             anchor.post {
                 if (isAdded && anchor.hasFocus()) {
@@ -735,17 +1292,18 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
             }
             return
         }
-        val tipHeight = binding.railTooltip.height.takeIf { it > 0 } ?: run {
-            binding.railTooltip.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            binding.railTooltip.measuredHeight
+        val tipHeight = tb.railTooltip.height.takeIf { it > 0 } ?: run {
+            tb.railTooltip.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            tb.railTooltip.measuredHeight
         }
-        binding.railTooltip.translationY =
+        tb.railTooltip.translationY =
             (anchor.top + anchor.height / 2f - tipHeight / 2f).coerceAtLeast(dpToPx(4).toFloat())
     }
 
     private fun hideRailTooltipIfUnfocused() {
+        val tb = tvBinding ?: return
         if (isAdded && rightRailActionButtons().none { it.hasFocus() }) {
-            binding.railTooltip.isVisible = false
+            tb.railTooltip.isVisible = false
         }
     }
 
@@ -784,15 +1342,15 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
     private fun showFastScrollHud(pos: Int, total: Int) {
         val item = displayedItems.getOrNull(pos) ?: return
         val bucket = FastJumpIndex.labelForItem(item, currentSortSpec, displayedItems)
-        binding.fastScrollHud.text = "$bucket · ${pos + 1}/$total"
-        binding.fastScrollHud.isVisible = true
-        binding.fastScrollHud.removeCallbacks(hideHudRunnable)
-        binding.fastScrollHud.postDelayed(hideHudRunnable, 900L)
+        views.fastScrollHud.text = "$bucket · ${pos + 1}/$total"
+        views.fastScrollHud.isVisible = true
+        views.fastScrollHud.removeCallbacks(hideHudRunnable)
+        views.fastScrollHud.postDelayed(hideHudRunnable, 900L)
     }
 
     private fun scheduleHideFastScrollHud() {
-        binding.fastScrollHud.removeCallbacks(hideHudRunnable)
-        binding.fastScrollHud.postDelayed(hideHudRunnable, 700L)
+        views.fastScrollHud.removeCallbacks(hideHudRunnable)
+        views.fastScrollHud.postDelayed(hideHudRunnable, 700L)
     }
 
     private fun dpToPx(dp: Int): Int =
@@ -835,6 +1393,130 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         helper.create().show()
     }
 
+    private fun showFilePreviewModal(item: BrowseItem) {
+        val ctx = requireContext()
+        val dlgBinding = DialogFilePreviewBinding.inflate(LayoutInflater.from(ctx))
+        dlgBinding.previewTitleView.text = item.name
+        dlgBinding.previewPlaceholderIcon.setImageResource(
+            when (item.kind) {
+                ItemKind.AUDIO -> R.drawable.ic_music_note_24
+                else -> R.drawable.ic_movie_24
+            },
+        )
+
+        val metaLines = mutableListOf<String>()
+        item.subtitle?.takeIf { it.isNotBlank() }?.let { metaLines += it }
+        val details = mutableListOf<String>()
+        if (item.sizeBytes > 0L) {
+            details += Formatter.formatShortFileSize(ctx, item.sizeBytes)
+        }
+        if (item.lastModifiedMs > 0L) {
+            val fmt = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+            details += fmt.format(Date(item.lastModifiedMs))
+        }
+        if (details.isNotEmpty()) {
+            metaLines += details.joinToString(" · ")
+        }
+        val subCount = when (val t = item.playbackTarget) {
+            is PlaybackTarget.SmbFile -> t.subtitlePaths.size
+            is PlaybackTarget.LocalFile -> t.subtitlePaths.size
+            else -> 0
+        }
+        if (subCount > 0) {
+            metaLines += "$subCount subtitle(s)"
+        }
+        dlgBinding.previewMetaView.text = metaLines.joinToString("\n")
+        dlgBinding.previewMetaView.isVisible = metaLines.isNotEmpty()
+
+        val thumbLoader = BrowserServices.thumbnailLoader
+        thumbLoader.load(
+            imageView = dlgBinding.previewThumbView,
+            placeholder = dlgBinding.previewPlaceholderIcon,
+            ref = item.thumbnail,
+            targetWidth = 640,
+            targetHeight = 360,
+            fallbackVideoRef = item.fallbackVideoThumbnail(),
+        )
+
+        fun collectAvailableFrames(): List<ThumbnailRef> {
+            val out = ArrayList<ThumbnailRef>(6)
+            val seen = HashSet<String>(6)
+            item.thumbnail?.let { primary ->
+                if (thumbLoader.isCachedOnDisk(primary) && seen.add(thumbLoader.cacheKey(primary))) {
+                    out += primary
+                }
+            }
+            for (frame in item.previewVideoThumbnails()) {
+                if (thumbLoader.isCachedOnDisk(frame) && seen.add(thumbLoader.cacheKey(frame))) {
+                    out += frame
+                }
+            }
+            return out
+        }
+
+        val cancelFlag = AtomicBoolean(false)
+        var cycleIndex = 0
+        var previewJob: Job? = null
+
+        fun showFrame(frames: List<ThumbnailRef>, idx: Int) {
+            if (frames.isEmpty()) return
+            val clamped = idx % frames.size
+            cycleIndex = clamped
+            thumbLoader.loadCachedOnly(
+                imageView = dlgBinding.previewThumbView,
+                placeholder = dlgBinding.previewPlaceholderIcon,
+                ref = frames[clamped],
+                targetWidth = 640,
+                targetHeight = 360,
+            )
+            dlgBinding.previewFrameIndicator.text = "${clamped + 1} / ${frames.size}"
+            dlgBinding.previewFrameIndicator.isVisible = frames.size > 1
+        }
+
+        val previewFrames = item.previewVideoThumbnails()
+        if (previewFrames.isNotEmpty()) {
+            dlgBinding.previewFrame.setOnClickListener {
+                val available = collectAvailableFrames()
+                if (available.size > 1) {
+                    showFrame(available, cycleIndex + 1)
+                }
+            }
+            previewJob = viewLifecycleOwner.lifecycleScope.launch {
+                val genJob = launch(Dispatchers.IO) {
+                    for (frame in previewFrames) {
+                        if (!isActive || cancelFlag.get()) break
+                        thumbLoader.generateVideoFrameToDisk(frame, cancelFlag)
+                    }
+                }
+                delay(600L)
+                while (isActive && !cancelFlag.get()) {
+                    val available = collectAvailableFrames()
+                    if (available.size > 1) {
+                        showFrame(available, cycleIndex + 1)
+                    } else if (available.size == 1 && !dlgBinding.previewFrameIndicator.isVisible) {
+                        showFrame(available, 0)
+                    }
+                    delay(1_500L)
+                }
+                genJob.cancel()
+            }
+        }
+
+        val dialog = AlertDialog.Builder(ctx)
+            .setView(dlgBinding.root)
+            .setPositiveButton(R.string.browser_preview_play) { _, _ ->
+                onBrowseItemClicked(item)
+            }
+            .setNegativeButton(R.string.browser_preview_close, null)
+            .create()
+        dialog.setOnDismissListener {
+            cancelFlag.set(true)
+            previewJob?.cancel()
+            thumbLoader.cancel(dlgBinding.previewThumbView)
+        }
+        dialog.show()
+    }
+
     private fun formatSortSpec(spec: SortSpec): String = when (spec) {
         SortSpec(SortField.NAME, SortOrder.ASC) -> getString(R.string.browser_sort_name_asc)
         SortSpec(SortField.NAME, SortOrder.DESC) -> getString(R.string.browser_sort_name_desc)
@@ -864,5 +1546,11 @@ class RemoteBrowserFragment : Fragment(R.layout.fragment_remote_browser) {
         is BrowseLocation.SmbServer -> loc.server
         is BrowseLocation.SmbFolder -> loc.server
         else -> null
+    }
+
+    companion object {
+        private const val MENU_REFRESH = 1
+        private const val MENU_OPEN_URL = 2
+        private const val MENU_SETTINGS = 3
     }
 }

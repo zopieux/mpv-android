@@ -156,4 +156,15 @@
         <item>playpause</item>
         <item>custom</item>
     </string-array>
+
+    <string-array name="browser_ui_mode_entries">
+        <item>Auto (detect TV / Phone)</item>
+        <item>TV (D-pad remote)</item>
+        <item>Phone (touch)</item>
+    </string-array>
+    <string-array name="browser_ui_mode_values" translatable="false">
+        <item>auto</item>
+        <item>tv</item>
+        <item>phone</item>
+    </string-array>
 </resources>

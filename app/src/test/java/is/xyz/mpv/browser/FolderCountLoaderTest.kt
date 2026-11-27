@@ -310,4 +310,43 @@ class FolderCountLoaderTest {
             }
         }
     }
+
+    @Test
+    fun cachesDefinitiveDescendantCountsAndReusesCachedSubtrees() = runBlocking {
+        val srv = RemoteServer("s1", "NAS", Protocol.SMB, "127.0.0.1", 445)
+        val parent = BrowseLocation.SmbFolder(srv, "Share", "Parent", "Parent")
+        val childA = parent.child("A")
+        val emptyLeaf = childA.child("EmptyLeaf")
+        val scanCounts = mutableMapOf<String, Int>()
+
+        val source = FolderListingSource { loc, _ ->
+            scanCounts[loc.pathKey] = (scanCounts[loc.pathKey] ?: 0) + 1
+            when (loc.pathKey) {
+                parent.pathKey -> FolderScanResult(1, listOf(childA))
+                childA.pathKey -> FolderScanResult(0, listOf(emptyLeaf))
+                emptyLeaf.pathKey -> FolderScanResult(0, emptyList())
+                else -> null
+            }
+        }
+        val loader = FolderCountLoader(
+            listingSource = source,
+            isThumbsIdle = { true },
+            awaitThumbsIdle = { },
+            settleMs = 0L,
+            workerDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        val parentCount = loader.countFolder(parent)
+        assertEquals(FolderCount(fileCount = 1, folderCount = 2, truncated = false), parentCount)
+        assertEquals(FolderCount(fileCount = 0, folderCount = 1, truncated = false), loader.getCached(childA.pathKey))
+        assertEquals(FolderCount(fileCount = 0, folderCount = 0, truncated = false), loader.getCached(emptyLeaf.pathKey))
+        assertTrue(loader.getCached(childA.pathKey)!!.isUseless)
+
+        // Counting parent again must reuse cached childA without re-scanning childA or emptyLeaf.
+        val parentCount2 = loader.countFolder(parent)
+        assertEquals(parentCount, parentCount2)
+        assertEquals(1, scanCounts[childA.pathKey])
+        assertEquals(1, scanCounts[emptyLeaf.pathKey])
+    }
 }

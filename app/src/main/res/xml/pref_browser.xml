@@ -1,6 +1,15 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <ListPreference
+        android:defaultValue="auto"
+        android:entries="@array/browser_ui_mode_entries"
+        android:entryValues="@array/browser_ui_mode_values"
+        android:key="browser_ui_mode"
+        android:title="@string/pref_browser_ui_mode_title"
+        app:iconSpaceReserved="false"
+        app:useSimpleSummaryProvider="true" />
+
     <Preference
         app:fragment="is.xyz.mpv.browser.prefs.SavedSortPreference"
         app:iconSpaceReserved="false"

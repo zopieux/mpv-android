@@ -31,11 +31,15 @@ class BreadcrumbAdapter(
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val loc = crumbs[position]
         val isLast = position == crumbs.lastIndex
+        val isSelectable = !isLast
+        val isFocusableCrumb = isSelectable || crumbs.size == 1
         with(holder.binding) {
             crumbSeparator.visibility = if (position == 0) View.GONE else View.VISIBLE
             crumbLabel.text = loc.label
             crumbLabel.setTypeface(null, if (isLast) Typeface.BOLD else Typeface.NORMAL)
             crumbLabel.alpha = if (isLast) 1.0f else 0.78f
+            crumbLabel.isFocusable = isFocusableCrumb
+            crumbLabel.isClickable = isSelectable
             crumbLabel.setOnClickListener {
                 val pos = holder.bindingAdapterPosition
                 if (pos != RecyclerView.NO_POSITION && pos < crumbs.lastIndex) {
@@ -45,6 +49,7 @@ class BreadcrumbAdapter(
             crumbLabel.setOnKeyListener { _, keyCode, event ->
                 if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
                 val pos = holder.bindingAdapterPosition
+                val deepestFocusable = (crumbs.lastIndex - 1).coerceAtLeast(0)
                 when (keyCode) {
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         onMoveDownToContent()
@@ -53,7 +58,7 @@ class BreadcrumbAdapter(
                     KeyEvent.KEYCODE_DPAD_UP -> true
                     KeyEvent.KEYCODE_DPAD_LEFT -> pos <= 0
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (pos != RecyclerView.NO_POSITION && pos >= crumbs.lastIndex) {
+                        if (pos != RecyclerView.NO_POSITION && pos >= deepestFocusable) {
                             onMoveRightToRightBar()
                             true
                         } else {

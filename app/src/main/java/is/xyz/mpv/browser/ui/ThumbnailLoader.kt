@@ -239,7 +239,13 @@ class ThumbnailLoader(
                 if (isVideoSuppressed(fallbackKey)) return@withPermit null
 
                 val generated = try {
-                    videoGenerator.generateJpeg(fallbackVideoRef.target, GEN_MAX_WIDTH, GEN_MAX_HEIGHT, cancelFlag)
+                    videoGenerator.generateJpeg(
+                        fallbackVideoRef.target,
+                        GEN_MAX_WIDTH,
+                        GEN_MAX_HEIGHT,
+                        fallbackVideoRef.seekFraction,
+                        cancelFlag,
+                    )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -266,6 +272,95 @@ class ThumbnailLoader(
             }
         }
         return null
+    }
+
+    fun cacheKey(ref: ThumbnailRef): String = fetcher.cacheKey(ref)
+
+    fun isCachedOnDisk(ref: ThumbnailRef): Boolean {
+        val key = fetcher.cacheKey(ref)
+        return diskCache.contains(key)
+    }
+
+    fun isVideoFrameSuppressed(ref: ThumbnailRef.VideoFrame): Boolean =
+        isVideoSuppressed(fetcher.cacheKey(ref))
+
+    /**
+     * Generates a single low-priority video frame directly to disk cache without counting toward
+     * high-priority [inFlightCount].
+     */
+    suspend fun generateVideoFrameToDisk(
+        ref: ThumbnailRef.VideoFrame,
+        cancelFlag: AtomicBoolean,
+    ): Boolean {
+        val gen = videoGenerator ?: return false
+        val key = fetcher.cacheKey(ref)
+        if (diskCache.get(key) != null) return true
+        if (isVideoSuppressed(key) || cancelFlag.get()) return false
+        return videoGenSemaphore.withPermit {
+            currentCoroutineContext().ensureActive()
+            if (cancelFlag.get()) return@withPermit false
+            if (diskCache.get(key) != null) return@withPermit true
+            if (isVideoSuppressed(key)) return@withPermit false
+
+            val generated = try {
+                gen.generateJpeg(ref.target, GEN_MAX_WIDTH, GEN_MAX_HEIGHT, ref.seekFraction, cancelFlag)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Preview thumbnail generation threw for $key: ${t.message}")
+                null
+            }
+            currentCoroutineContext().ensureActive()
+            if (cancelFlag.get()) return@withPermit false
+            if (generated != null && generated.isNotEmpty()) {
+                videoFailures.remove(key)
+                diskCache.put(key, generated)
+                true
+            } else {
+                val nextAttempts = (videoFailures[key]?.attempts ?: 0) + 1
+                val retryAfter = if (nextAttempts >= MAX_VIDEO_ATTEMPTS) {
+                    Long.MAX_VALUE
+                } else {
+                    clockMs() + VIDEO_RETRY_COOLDOWN_MS
+                }
+                videoFailures[key] = VideoFailureState(nextAttempts, retryAfter)
+                false
+            }
+        }
+    }
+
+    fun loadCachedOnly(
+        imageView: ImageView,
+        placeholder: View?,
+        ref: ThumbnailRef,
+        targetWidth: Int,
+        targetHeight: Int,
+    ) {
+        val key = fetcher.cacheKey(ref)
+        val memKey = "$key@${targetWidth}x$targetHeight"
+        val cachedBmp = memoryCache.get(memKey)
+        if (cachedBmp != null) {
+            cancel(imageView)
+            imageView.setImageBitmap(cachedBmp)
+            placeholder?.visibility = View.GONE
+            return
+        }
+        cancel(imageView)
+        val requestToken = "cached|$key"
+        imageView.setTag(R.id.placeholderIcon, requestToken)
+        val cancelFlag = AtomicBoolean(false)
+        val job = scope.launch {
+            val bytes = diskCache.get(key) ?: return@launch
+            ensureActive()
+            val bmp = decodeSampled(bytes, targetWidth, targetHeight) ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (imageView.getTag(R.id.placeholderIcon) != requestToken) return@withContext
+                memoryCache.put(memKey, bmp)
+                imageView.setImageBitmap(bmp)
+                placeholder?.visibility = View.GONE
+            }
+        }
+        imageView.setTag(R.id.thumbView, ActiveThumbRequest(requestToken, targetWidth, targetHeight, job, cancelFlag))
     }
 
     fun invalidateRefs(refs: Collection<ThumbnailRef>) {

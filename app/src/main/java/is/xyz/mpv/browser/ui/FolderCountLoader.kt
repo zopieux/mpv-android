@@ -2,6 +2,7 @@ package `is`.xyz.mpv.browser.ui
 
 import android.util.Log
 import `is`.xyz.mpv.browser.cache.DirectoryCache
+import `is`.xyz.mpv.browser.local.LocalFileClient
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.FolderCount
 import `is`.xyz.mpv.browser.model.ItemKind
@@ -42,6 +43,7 @@ class DefaultFolderListingSource(
     private val upnpClient: UpnpClient,
     private val directoryCache: DirectoryCache,
     private val credsProvider: (RemoteServer) -> SmbCredentials?,
+    private val localFileClient: LocalFileClient = LocalFileClient(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) : FolderListingSource {
     override suspend fun scanFolder(location: BrowseLocation, deadlineMs: Long): FolderScanResult? {
@@ -53,6 +55,13 @@ class DefaultFolderListingSource(
         }
         return try {
             when (location) {
+                is BrowseLocation.LocalFolder -> {
+                    val scan = localFileClient.scanDirectoryForCount(location) ?: return null
+                    FolderScanResult(
+                        playableFileCount = scan.playableFileCount,
+                        childFolders = scan.childFolderNames.map { location.child(it) },
+                    )
+                }
                 is BrowseLocation.SmbFolder -> {
                     val creds = credsProvider(location.server) ?: SmbCredentials.GUEST
                     val scan = smbClient.scanDirectoryForCount(location, creds) ?: return null
@@ -102,6 +111,7 @@ class FolderCountLoader(
 
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
     private val folderLoadActive = MutableStateFlow(false)
+    private val busyState = MutableStateFlow(false)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val listeners = CopyOnWriteArrayList<(String, FolderCount) -> Unit>()
 
@@ -110,6 +120,22 @@ class FolderCountLoader(
     private var workerJob: Job? = null
     private var currentRunningPathKey: String? = null
     private var currentRunningJob: Job? = null
+
+    val isIdle: Boolean
+        get() = !busyState.value
+
+    suspend fun awaitIdle(settleMs: Long = 200L) {
+        while (true) {
+            busyState.first { !it }
+            if (settleMs <= 0L) return
+            delay(settleMs)
+            if (!busyState.value) return
+        }
+    }
+
+    private fun updateBusyLocked() {
+        busyState.value = pendingQueue.isNotEmpty() || currentRunningJob != null || workerJob?.isActive == true
+    }
 
     fun setFolderLoadActive(active: Boolean) {
         folderLoadActive.value = active
@@ -128,7 +154,10 @@ class FolderCountLoader(
     }
 
     fun request(location: BrowseLocation) {
-        if (location !is BrowseLocation.SmbFolder && location !is BrowseLocation.UpnpFolder) return
+        if (location !is BrowseLocation.SmbFolder &&
+            location !is BrowseLocation.UpnpFolder &&
+            location !is BrowseLocation.LocalFolder
+        ) return
         val pathKey = location.pathKey
         if (cache.containsKey(pathKey)) return
         synchronized(queueLock) {
@@ -137,6 +166,7 @@ class FolderCountLoader(
             if (pendingQueue.any { it.pathKey == pathKey }) return
             pendingQueue.addLast(location)
             ensureWorkerLocked()
+            updateBusyLocked()
         }
     }
 
@@ -152,6 +182,7 @@ class FolderCountLoader(
             if (currentRunningPathKey == pathKey) {
                 jobToCancel = currentRunningJob
             }
+            updateBusyLocked()
         }
         jobToCancel?.cancel()
     }
@@ -164,6 +195,7 @@ class FolderCountLoader(
             currentRunningJob = null
             val worker = workerJob
             workerJob = null
+            updateBusyLocked()
             listOfNotNull(running, worker)
         }
         jobsToCancel.forEach { it.cancel() }
@@ -204,12 +236,14 @@ class FolderCountLoader(
                         workerJob = null
                         currentRunningPathKey = null
                         currentRunningJob = null
+                        updateBusyLocked()
                         return
                     }
                     val loc = pendingQueue.removeFirst()
                     val itemJob = Job(coroutineContext[Job])
                     currentRunningPathKey = loc.pathKey
                     currentRunningJob = itemJob
+                    updateBusyLocked()
                     loc to itemJob
                 }
                 val (loc, itemJob) = next
@@ -253,6 +287,7 @@ class FolderCountLoader(
                 if (workerJob === selfJob) {
                     workerJob = null
                 }
+                updateBusyLocked()
             }
         }
     }
@@ -276,15 +311,21 @@ class FolderCountLoader(
         }
     }
 
+    private class ScanNode(
+        val location: BrowseLocation,
+        var directFiles: Int = 0,
+        var directFolders: Int = 0,
+        var truncated: Boolean = false,
+        val children: MutableList<ScanNode> = mutableListOf(),
+    )
+
     internal suspend fun countFolder(root: BrowseLocation): FolderCount? {
-        val queue = ArrayDeque<Pair<BrowseLocation, Int>>()
+        val rootNode = ScanNode(root)
+        val queue = ArrayDeque<Pair<ScanNode, Int>>()
         val visited = HashSet<String>()
         visitKeyOf(root)?.let { visited += it }
-        queue.addLast(root to 0)
+        queue.addLast(rootNode to 0)
 
-        var totalFiles = 0
-        var totalFolders = 0
-        var truncated = false
         var activeElapsedMs = 0L
 
         while (queue.isNotEmpty()) {
@@ -295,46 +336,80 @@ class FolderCountLoader(
             }
             val remainingMs = maxDurationMs - activeElapsedMs
             if (remainingMs <= 0L) {
-                truncated = true
+                for ((pendingNode, _) in queue) {
+                    pendingNode.truncated = true
+                }
                 break
             }
 
-            val (loc, depth) = queue.removeFirst()
+            val (node, depth) = queue.removeFirst()
+            if (depth > 0) {
+                val cached = getCached(node.location.pathKey)
+                if (cached != null && !cached.truncated) {
+                    node.directFiles = cached.fileCount
+                    node.directFolders = cached.folderCount
+                    node.truncated = false
+                    continue
+                }
+            }
+
             val stepStartMs = clockMs()
-            val scan = listingSource.scanFolder(loc, stepStartMs + remainingMs)
+            val scan = listingSource.scanFolder(node.location, stepStartMs + remainingMs)
             activeElapsedMs += (clockMs() - stepStartMs).coerceAtLeast(0L)
 
             if (scan == null) {
                 if (depth == 0) return null
-                truncated = true
+                node.truncated = true
                 continue
             }
 
-            totalFiles += scan.playableFileCount
-            totalFolders += scan.childFolders.size
+            node.directFiles = scan.playableFileCount
+            node.directFolders = scan.childFolders.size
             if (scan.pageTruncated) {
-                truncated = true
+                node.truncated = true
             }
 
             if (scan.childFolders.isNotEmpty()) {
                 if (depth + 1 >= maxDepth) {
-                    truncated = true
+                    node.truncated = true
                 } else {
                     for (child in scan.childFolders) {
                         val visitKey = visitKeyOf(child)
                         if (visitKey == null || visited.add(visitKey)) {
-                            queue.addLast(child to (depth + 1))
+                            val childNode = ScanNode(child)
+                            node.children += childNode
+                            queue.addLast(childNode to (depth + 1))
                         }
                     }
                 }
             }
         }
-        return FolderCount(totalFiles, totalFolders, truncated)
+        return aggregateAndCacheDescendants(rootNode, isRoot = true)
+    }
+
+    private fun aggregateAndCacheDescendants(node: ScanNode, isRoot: Boolean): FolderCount {
+        var totalFiles = node.directFiles
+        var totalFolders = node.directFolders
+        var truncated = node.truncated
+        for (child in node.children) {
+            val childCount = aggregateAndCacheDescendants(child, isRoot = false)
+            totalFiles += childCount.fileCount
+            totalFolders += childCount.folderCount
+            if (childCount.truncated) {
+                truncated = true
+            }
+        }
+        val result = FolderCount(totalFiles, totalFolders, truncated)
+        if (!isRoot && !truncated) {
+            cache.putIfAbsent(node.location.pathKey, CacheEntry.Ready(result))
+        }
+        return result
     }
 
     private fun visitKeyOf(loc: BrowseLocation): String? = when (loc) {
         is BrowseLocation.UpnpFolder -> "upnp:${loc.server.id}:${loc.objectId}"
         is BrowseLocation.SmbFolder -> loc.pathKey
+        is BrowseLocation.LocalFolder -> loc.pathKey
         else -> null
     }
 

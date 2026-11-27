@@ -7,6 +7,7 @@ import `is`.xyz.mpv.browser.discovery.LanDiscoveryManager
 import `is`.xyz.mpv.browser.discovery.MulticastLockHelper
 import `is`.xyz.mpv.browser.discovery.SmbDiscovery
 import `is`.xyz.mpv.browser.discovery.UpnpDiscovery
+import `is`.xyz.mpv.browser.local.LocalFileClient
 import `is`.xyz.mpv.browser.prefs.AndroidKeystoreCipher
 import `is`.xyz.mpv.browser.prefs.BrowserPrefs
 import `is`.xyz.mpv.browser.prefs.FolderSortStore
@@ -14,11 +15,14 @@ import `is`.xyz.mpv.browser.prefs.SharedPreferencesKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentialStore
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
+import `is`.xyz.mpv.browser.ui.DefaultDirectoryItemsSource
 import `is`.xyz.mpv.browser.ui.DefaultFolderListingSource
+import `is`.xyz.mpv.browser.ui.DirectorySearchEngine
 import `is`.xyz.mpv.browser.ui.FfmpegVideoThumbnailGenerator
 import `is`.xyz.mpv.browser.ui.FolderCountLoader
 import `is`.xyz.mpv.browser.ui.ThumbnailFetcher
 import `is`.xyz.mpv.browser.ui.ThumbnailLoader
+import `is`.xyz.mpv.browser.ui.VideoPreviewLoader
 import `is`.xyz.mpv.browser.upnp.UpnpClient
 import java.io.File
 
@@ -38,6 +42,8 @@ object BrowserServices {
         private set
     lateinit var smbClient: SmbClient
         private set
+    lateinit var localFileClient: LocalFileClient
+        private set
     lateinit var smbHttpProxy: SmbHttpProxy
         private set
     lateinit var thumbnailFetcher: ThumbnailFetcher
@@ -45,6 +51,10 @@ object BrowserServices {
     lateinit var thumbnailLoader: ThumbnailLoader
         private set
     lateinit var folderCountLoader: FolderCountLoader
+        private set
+    lateinit var videoPreviewLoader: VideoPreviewLoader
+        private set
+    lateinit var directorySearchEngine: DirectorySearchEngine
         private set
 
     fun init(context: Context) {
@@ -71,6 +81,7 @@ object BrowserServices {
             )
             upnpClient = UpnpClient()
             smbClient = SmbClient()
+            localFileClient = LocalFileClient()
             smbHttpProxy = SmbHttpProxy(smbClient)
             thumbnailFetcher = ThumbnailFetcher(smbClient) { server ->
                 smbCredentialStore.get(server)
@@ -91,9 +102,32 @@ object BrowserServices {
                     upnpClient = upnpClient,
                     directoryCache = directoryCache,
                     credsProvider = { server -> smbCredentialStore.get(server) },
+                    localFileClient = localFileClient,
                 ),
                 isThumbsIdle = { thumbnailLoader.isIdle },
                 awaitThumbsIdle = { ms -> thumbnailLoader.awaitIdle(ms) },
+            )
+            videoPreviewLoader = VideoPreviewLoader(
+                generateFrame = { ref, cancelFlag -> thumbnailLoader.generateVideoFrameToDisk(ref, cancelFlag) },
+                isFrameCached = { ref -> thumbnailLoader.isCachedOnDisk(ref) },
+                isFrameSuppressed = { ref -> thumbnailLoader.isVideoFrameSuppressed(ref) },
+                isHigherPriorityIdle = { thumbnailLoader.isIdle && folderCountLoader.isIdle },
+                awaitHigherPriorityIdle = { ms ->
+                    while (true) {
+                        thumbnailLoader.awaitIdle(ms)
+                        folderCountLoader.awaitIdle(ms)
+                        if (thumbnailLoader.isIdle && folderCountLoader.isIdle) break
+                    }
+                },
+            )
+            directorySearchEngine = DirectorySearchEngine(
+                itemsSource = DefaultDirectoryItemsSource(
+                    smbClient = smbClient,
+                    upnpClient = upnpClient,
+                    directoryCache = directoryCache,
+                    credsProvider = { server -> smbCredentialStore.get(server) },
+                    localFileClient = localFileClient,
+                ),
             )
             initialized = true
         }

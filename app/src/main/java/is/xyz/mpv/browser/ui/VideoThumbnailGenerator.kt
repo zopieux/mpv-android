@@ -18,6 +18,14 @@ interface VideoThumbnailGenerator {
         maxHeight: Int,
         cancelFlag: AtomicBoolean,
     ): ByteArray?
+
+    suspend fun generateJpeg(
+        target: PlaybackTarget,
+        maxWidth: Int,
+        maxHeight: Int,
+        seekFraction: Float,
+        cancelFlag: AtomicBoolean,
+    ): ByteArray? = generateJpeg(target, maxWidth, maxHeight, cancelFlag)
 }
 
 class FfmpegVideoThumbnailGenerator(
@@ -31,12 +39,21 @@ class FfmpegVideoThumbnailGenerator(
         maxWidth: Int,
         maxHeight: Int,
         cancelFlag: AtomicBoolean,
+    ): ByteArray? = generateJpeg(target, maxWidth, maxHeight, seekFraction, cancelFlag)
+
+    override suspend fun generateJpeg(
+        target: PlaybackTarget,
+        maxWidth: Int,
+        maxHeight: Int,
+        seekFraction: Float,
+        cancelFlag: AtomicBoolean,
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (cancelFlag.get()) return@withContext null
 
         var tempStream: SmbHttpProxy.TemporaryStream? = null
         val url = when (target) {
             is PlaybackTarget.DirectUrl -> target.url
+            is PlaybackTarget.LocalFile -> target.path
             is PlaybackTarget.SmbFile -> {
                 val creds = credsProvider(target.server) ?: SmbCredentials.GUEST
                 smbHttpProxy.registerTemporary(target, creds).also { tempStream = it }.url

@@ -229,6 +229,21 @@
     <string name="browser_sort_inherited">%1$s (inherited)</string>
     <string name="browser_empty_servers">No UPnP or SMB servers found on the network.</string>
     <string name="browser_empty_folder">This folder is empty.</string>
+    <string name="browser_empty_search">No matching items.</string>
+    <string name="browser_up">Parent folder</string>
+    <string name="browser_search">Search</string>
+    <string name="browser_search_hint">Filter folder…</string>
+    <string name="browser_search_close">Close search</string>
+    <string name="browser_search_clear">Clear search</string>
+    <string name="browser_search_subfolders">Subfolders</string>
+    <string name="browser_search_scanning">Scanning subfolders… (%1$d matches)</string>
+    <string name="browser_search_results">%1$d matches</string>
+    <string name="browser_search_results_partial">%1$d matches (partial)</string>
+    <string name="browser_more_options">More options</string>
+    <string name="browser_badge_local">LOCAL</string>
+    <string name="browser_preview_play">Play</string>
+    <string name="browser_preview_close">Close</string>
+    <string name="browser_storage_permission_denied">Storage permission is required to browse local files.</string>
     <string name="browser_error_load">Failed to load: %1$s</string>
     <string name="smb_auth_title">Sign in to %1$s</string>
     <string name="smb_auth_failed">Authentication failed. Please re-enter credentials.</string>
@@ -239,7 +254,8 @@
 
     <!-- Browser settings -->
     <string name="pref_header_browser">File browser</string>
-    <string name="pref_header_browser_summary">Manage saved folder sorting and SMB credentials</string>
+    <string name="pref_header_browser_summary">Manage browser layout, saved sorting, and SMB credentials</string>
+    <string name="pref_browser_ui_mode_title">Browser interface mode</string>
     <string name="pref_browser_saved_sorts_title">Saved folder sorting</string>
     <string name="pref_browser_saved_sorts_summary">View or forget per-folder sort orders</string>
     <string name="pref_browser_smb_creds_title">Saved SMB credentials</string>

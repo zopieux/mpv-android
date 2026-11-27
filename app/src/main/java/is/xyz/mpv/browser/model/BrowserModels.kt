@@ -60,10 +60,30 @@ sealed class BrowseLocation(
             return SmbFolder(server, share, next, name)
         }
     }
+
+    data class LocalFolder(
+        val absolutePath: String,
+        val title: String,
+        val rootPath: String = absolutePath,
+    ) : BrowseLocation(buildLocalPathKey(absolutePath), title) {
+        fun child(name: String): LocalFolder {
+            val sep = if (absolutePath.endsWith('/')) "" else "/"
+            return LocalFolder("$absolutePath$sep$name", name, rootPath)
+        }
+    }
 }
 
 private fun encodeSegment(segment: String): String =
     URLEncoder.encode(segment, StandardCharsets.UTF_8.name())
+
+private fun buildLocalPathKey(absolutePath: String): String {
+    val trimmed = absolutePath.trim('/')
+    return if (trimmed.isEmpty()) {
+        "local:"
+    } else {
+        "local:" + trimmed.split('/').joinToString("/") { encodeSegment(it) }
+    }
+}
 
 private fun buildSmbPathKey(serverId: String, share: String, relativePath: String): String {
     val encodedShare = encodeSegment(share)
@@ -77,6 +97,7 @@ private fun buildSmbPathKey(serverId: String, share: String, relativePath: Strin
 
 enum class ItemKind {
     SERVER,
+    STORAGE,
     FOLDER,
     VIDEO,
     AUDIO,
@@ -87,11 +108,27 @@ sealed class ThumbnailRef {
     data class HttpUrl(val url: String) : ThumbnailRef()
     data class SmbFile(val server: RemoteServer, val share: String, val path: String) : ThumbnailRef()
     data class SmbFolderArt(val server: RemoteServer, val share: String, val dirPath: String) : ThumbnailRef()
-    data class VideoFrame(val target: PlaybackTarget) : ThumbnailRef()
+    data class LocalFile(val path: String) : ThumbnailRef()
+    data class LocalFolderArt(val dirPath: String) : ThumbnailRef()
+    data class VideoFrame(
+        val target: PlaybackTarget,
+        val seekFraction: Float = DEFAULT_SEEK_FRACTION,
+    ) : ThumbnailRef() {
+        companion object {
+            const val DEFAULT_SEEK_FRACTION = 0.10f
+            val PREVIEW_SEEK_FRACTIONS = floatArrayOf(0.10f, 0.28f, 0.46f, 0.64f, 0.82f)
+        }
+    }
 }
 
 sealed class PlaybackTarget {
     data class DirectUrl(val url: String, val title: String) : PlaybackTarget()
+    data class LocalFile(
+        val path: String,
+        val title: String,
+        val sizeBytes: Long = 0L,
+        val subtitlePaths: List<String> = emptyList(),
+    ) : PlaybackTarget()
     data class SmbFile(
         val server: RemoteServer,
         val share: String,
@@ -114,14 +151,21 @@ data class BrowseItem(
     val subtitle: String? = null,
 ) {
     val isContainer: Boolean
-        get() = kind == ItemKind.SERVER || kind == ItemKind.FOLDER
+        get() = kind == ItemKind.SERVER || kind == ItemKind.STORAGE || kind == ItemKind.FOLDER
 
     fun fallbackVideoThumbnail(): ThumbnailRef.VideoFrame? =
         if (kind == ItemKind.VIDEO && playbackTarget != null) ThumbnailRef.VideoFrame(playbackTarget) else null
 
+    fun previewVideoThumbnails(): List<ThumbnailRef.VideoFrame> =
+        if (kind == ItemKind.VIDEO && playbackTarget != null) {
+            ThumbnailRef.VideoFrame.PREVIEW_SEEK_FRACTIONS.map { ThumbnailRef.VideoFrame(playbackTarget, it) }
+        } else {
+            emptyList()
+        }
+
     fun allThumbnailRefs(): List<ThumbnailRef> = buildList {
         thumbnail?.let(::add)
-        fallbackVideoThumbnail()?.let(::add)
+        addAll(previewVideoThumbnails())
     }
 }
 
