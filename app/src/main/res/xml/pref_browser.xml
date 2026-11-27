@@ -1,0 +1,16 @@
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <Preference
+        app:fragment="is.xyz.mpv.browser.prefs.SavedSortPreference"
+        app:iconSpaceReserved="false"
+        app:summary="@string/pref_browser_saved_sorts_summary"
+        app:title="@string/pref_browser_saved_sorts_title" />
+
+    <Preference
+        app:fragment="is.xyz.mpv.browser.prefs.SavedSmbCredentialsPreference"
+        app:iconSpaceReserved="false"
+        app:summary="@string/pref_browser_smb_creds_summary"
+        app:title="@string/pref_browser_smb_creds_title" />
+
+</PreferenceScreen>

@@ -1,4 +1,5 @@
-#!/bin/bash -e
+#!/usr/bin/env bash
+set -e
 
 # go to buildscripts root folder
 cd "$( dirname "${BASH_SOURCE[0]}" )/.."

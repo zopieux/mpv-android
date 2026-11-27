@@ -212,4 +212,42 @@
     <!-- File picker -->
     <string name="nnf_name">Name</string>
     <string name="nnf_permission_external_write_denied">Permission to access file system denied</string>
+
+    <!-- Remote file browser -->
+    <string name="browser_root">Browse</string>
+    <string name="browser_toggle_layout">Switch grid or list view</string>
+    <string name="browser_switch_to_list">List view</string>
+    <string name="browser_switch_to_grid">Grid view</string>
+    <string name="browser_sort">Sort</string>
+    <string name="browser_refresh">Refresh</string>
+    <string name="browser_sort_name_asc">Name (A–Z)</string>
+    <string name="browser_sort_name_desc">Name (Z–A)</string>
+    <string name="browser_sort_date_asc">Date modified (oldest first)</string>
+    <string name="browser_sort_date_desc">Date modified (newest first)</string>
+    <string name="browser_sort_size_asc">Size (smallest first)</string>
+    <string name="browser_sort_size_desc">Size (largest first)</string>
+    <string name="browser_sort_inherited">%1$s (inherited)</string>
+    <string name="browser_empty_servers">No UPnP or SMB servers found on the network.</string>
+    <string name="browser_empty_folder">This folder is empty.</string>
+    <string name="browser_error_load">Failed to load: %1$s</string>
+    <string name="smb_auth_title">Sign in to %1$s</string>
+    <string name="smb_auth_failed">Authentication failed. Please re-enter credentials.</string>
+    <string name="smb_auth_guest">Connect as Guest</string>
+    <string name="smb_auth_username">Username</string>
+    <string name="smb_auth_password">Password</string>
+    <string name="smb_auth_domain">Domain / Workgroup (optional)</string>
+
+    <!-- Browser settings -->
+    <string name="pref_header_browser">File browser</string>
+    <string name="pref_header_browser_summary">Manage saved folder sorting and SMB credentials</string>
+    <string name="pref_browser_saved_sorts_title">Saved folder sorting</string>
+    <string name="pref_browser_saved_sorts_summary">View or forget per-folder sort orders</string>
+    <string name="pref_browser_smb_creds_title">Saved SMB credentials</string>
+    <string name="pref_browser_smb_creds_summary">View or forget saved SMB logins</string>
+    <string name="pref_browser_forget_all">Forget all</string>
+    <string name="pref_browser_forget_confirm_title">Forget entry?</string>
+    <string name="pref_browser_forget_confirm_msg">Remove saved setting for \"%1$s\"?</string>
+    <string name="pref_browser_forget_all_confirm_msg">Remove all saved entries in this list?</string>
+    <string name="pref_browser_empty_sorts">No saved folder sort preferences.</string>
+    <string name="pref_browser_empty_creds">No saved SMB credentials.</string>
 </resources>

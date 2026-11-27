@@ -2,6 +2,11 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <Preference
+        app:fragment="is.xyz.mpv.browser.prefs.BrowserPreference"
+        app:icon="@drawable/round_dns_24"
+        app:summary="@string/pref_header_browser_summary"
+        app:title="@string/pref_header_browser" />
+    <Preference
         app:fragment="is.xyz.mpv.preferences.PreferenceActivity$GeneralPreference"
         app:icon="@drawable/round_palette_24"
         app:summary="@string/pref_header_general_summary"

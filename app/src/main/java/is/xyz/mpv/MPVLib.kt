@@ -3,6 +3,7 @@ package `is`.xyz.mpv
 import android.content.Context
 import android.graphics.Bitmap
 import android.view.Surface
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Wrapper for native library
 
@@ -26,6 +27,14 @@ object MPVLib {
     external fun setOptionString(name: String, value: String): Int
 
     external fun grabThumbnail(dimension: Int): Bitmap?
+
+    external fun extractVideoThumbnail(
+        url: String,
+        maxWidth: Int,
+        maxHeight: Int,
+        seekFraction: Float,
+        cancelFlag: AtomicBoolean?,
+    ): IntArray?
 
     external fun getPropertyInt(property: String): Int?
     external fun setPropertyInt(property: String, value: Int)
