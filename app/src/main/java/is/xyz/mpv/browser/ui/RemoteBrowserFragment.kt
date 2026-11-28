@@ -38,6 +38,7 @@ import `is`.xyz.mpv.MPVActivity
 import `is`.xyz.mpv.R
 import `is`.xyz.mpv.Utils
 import `is`.xyz.mpv.browser.BrowserServices
+import `is`.xyz.mpv.browser.cache.VideoDurationCache
 import `is`.xyz.mpv.browser.local.LocalStoragePermissions
 import `is`.xyz.mpv.browser.model.BrowseItem
 import `is`.xyz.mpv.browser.model.BrowseLocation
@@ -45,6 +46,7 @@ import `is`.xyz.mpv.browser.model.BrowseSorter
 import `is`.xyz.mpv.browser.model.FastJumpEntry
 import `is`.xyz.mpv.browser.model.FastJumpIndex
 import `is`.xyz.mpv.browser.model.FolderCount
+import `is`.xyz.mpv.browser.model.FolderCountFormatter
 import `is`.xyz.mpv.browser.model.ItemKind
 import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.Protocol
@@ -55,6 +57,7 @@ import `is`.xyz.mpv.browser.model.SortSpec
 import `is`.xyz.mpv.browser.model.ThumbnailRef
 import `is`.xyz.mpv.browser.prefs.BrowserUiMode
 import `is`.xyz.mpv.browser.prefs.BrowserUiModeResolver
+import `is`.xyz.mpv.browser.prefs.FavoritesStore
 import `is`.xyz.mpv.browser.prefs.LayoutMode
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbAuthException
@@ -132,6 +135,7 @@ class RemoteBrowserFragment : Fragment() {
     private var searchActive: Boolean = false
     private var searchQuery: String = ""
     private var searchRecurse: Boolean = false
+    private var pendingScrollToTopOnSearch: Boolean = false
     private var recursiveScanJob: Job? = null
     private var recursiveScanLocationKey: String? = null
     private var recursiveEntries: List<SearchableEntry> = emptyList()
@@ -142,6 +146,11 @@ class RemoteBrowserFragment : Fragment() {
     private val folderCountListener: (String, FolderCount) -> Unit = { pathKey, _ ->
         if (isAdded) {
             itemAdapter.notifyFolderCountUpdated(pathKey)
+        }
+    }
+    private val videoDurationListener: (String, Int) -> Unit = { durationKey, _ ->
+        if (isAdded) {
+            itemAdapter.notifyVideoDurationUpdated(durationKey)
         }
     }
 
@@ -229,21 +238,25 @@ class RemoteBrowserFragment : Fragment() {
                     BrowserServices.videoPreviewLoader.prioritize(item.id)
                 }
             },
-            onItemLongClick = if (uiMode == BrowserUiMode.PHONE) {
-                { item ->
-                    if (!item.isContainer) {
-                        showFilePreviewModal(item)
-                        true
-                    } else {
-                        false
-                    }
+            onItemLongClick = { item ->
+                if (!FavoritesStore.isFavoritable(item)) {
+                    false
+                } else if (uiMode == BrowserUiMode.PHONE) {
+                    showFilePreviewModal(item)
+                    true
+                } else {
+                    toggleFavorite(item, showToast = true)
+                    true
                 }
-            } else {
-                null
+            },
+            isFavorite = { item -> BrowserServices.favoritesStore.isFavorite(item) },
+            videoDurationProvider = { item ->
+                item.playbackTarget?.let { BrowserServices.videoDurationCache.get(it) }
             },
             enablePreviewCycling = uiMode == BrowserUiMode.TV,
         )
         BrowserServices.folderCountLoader.addListener(folderCountListener)
+        BrowserServices.videoDurationCache.addListener(videoDurationListener)
         views.contentRecycler.adapter = itemAdapter
 
         if (uiMode == BrowserUiMode.TV) {
@@ -266,7 +279,12 @@ class RemoteBrowserFragment : Fragment() {
         views.sortBtn.setOnClickListener { showSortDialog() }
         views.emptyRetryBtn.setOnClickListener {
             pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
-            refreshCurrentLocation()
+            refreshCurrentLocation(clearThumbCache = false)
+        }
+        views.emptyRetryBtn.setOnLongClickListener {
+            pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
+            refreshCurrentLocation(clearThumbCache = true)
+            true
         }
 
         backCallback = object : OnBackPressedCallback(false) {
@@ -295,7 +313,12 @@ class RemoteBrowserFragment : Fragment() {
 
         tb.refreshBtn.setOnClickListener {
             pendingFocusMode = PendingFocusMode.KEEP_CURRENT
-            refreshCurrentLocation()
+            refreshCurrentLocation(clearThumbCache = false)
+        }
+        tb.refreshBtn.setOnLongClickListener {
+            pendingFocusMode = PendingFocusMode.KEEP_CURRENT
+            refreshCurrentLocation(clearThumbCache = true)
+            true
         }
         tb.openUrlBtn.setOnClickListener { showOpenUrlDialog() }
         tb.settingsBtn.setOnClickListener {
@@ -361,6 +384,7 @@ class RemoteBrowserFragment : Fragment() {
             if (next != searchQuery) {
                 searchQuery = next
                 if (searchActive) {
+                    pendingScrollToTopOnSearch = true
                     refreshDisplayedSort()
                 }
             }
@@ -369,6 +393,7 @@ class RemoteBrowserFragment : Fragment() {
         pb.searchRecurseToggle.setOnClickListener {
             searchRecurse = !searchRecurse
             pb.searchRecurseToggle.isSelected = searchRecurse
+            pendingScrollToTopOnSearch = true
             if (searchRecurse) {
                 startRecursiveScanIfNeeded()
             } else {
@@ -412,13 +437,19 @@ class RemoteBrowserFragment : Fragment() {
     private fun showPhoneOverflowMenu(anchor: View) {
         val popup = PopupMenu(requireContext(), anchor)
         popup.menu.add(0, MENU_REFRESH, 0, R.string.browser_refresh)
-        popup.menu.add(0, MENU_OPEN_URL, 1, R.string.action_open_url)
-        popup.menu.add(0, MENU_SETTINGS, 2, R.string.action_settings)
+        popup.menu.add(0, MENU_REFRESH_THUMBS, 1, R.string.browser_refresh_with_thumbs)
+        popup.menu.add(0, MENU_OPEN_URL, 2, R.string.action_open_url)
+        popup.menu.add(0, MENU_SETTINGS, 3, R.string.action_settings)
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_REFRESH -> {
                     pendingFocusMode = PendingFocusMode.KEEP_CURRENT
-                    refreshCurrentLocation()
+                    refreshCurrentLocation(clearThumbCache = false)
+                    true
+                }
+                MENU_REFRESH_THUMBS -> {
+                    pendingFocusMode = PendingFocusMode.KEEP_CURRENT
+                    refreshCurrentLocation(clearThumbCache = true)
                     true
                 }
                 MENU_OPEN_URL -> {
@@ -544,12 +575,10 @@ class RemoteBrowserFragment : Fragment() {
         }
         refreshDisplayedSort()
         itemAdapter.requestVisibleFolderCounts(views.contentRecycler)
-        if (uiMode == BrowserUiMode.TV && displayedItems.isNotEmpty()) {
-            BrowserServices.videoPreviewLoader.setFolderItems(displayedItems)
-        }
     }
 
     override fun onPause() {
+        BrowserServices.thumbnailPrefetcher.cancelPending()
         BrowserServices.folderCountLoader.cancelPending()
         BrowserServices.videoPreviewLoader.cancelPending()
         super.onPause()
@@ -557,6 +586,9 @@ class RemoteBrowserFragment : Fragment() {
 
     override fun onDestroyView() {
         BrowserServices.folderCountLoader.removeListener(folderCountListener)
+        BrowserServices.videoDurationCache.removeListener(videoDurationListener)
+        BrowserServices.thumbnailPrefetcher.cancelPending()
+        BrowserServices.thumbnailPrefetcher.setFolderLoadActive(false)
         BrowserServices.folderCountLoader.cancelPending()
         BrowserServices.folderCountLoader.setFolderLoadActive(false)
         BrowserServices.videoPreviewLoader.cancelPending()
@@ -570,6 +602,7 @@ class RemoteBrowserFragment : Fragment() {
     }
 
     private fun setFolderLoadActive(active: Boolean) {
+        BrowserServices.thumbnailPrefetcher.setFolderLoadActive(active)
         BrowserServices.folderCountLoader.setFolderLoadActive(active)
         BrowserServices.videoPreviewLoader.setFolderLoadActive(active)
     }
@@ -621,7 +654,7 @@ class RemoteBrowserFragment : Fragment() {
         }
     }
 
-    private fun refreshCurrentLocation() {
+    private fun refreshCurrentLocation(clearThumbCache: Boolean = false) {
         val loc = currentLocation()
         val cachedItems = if (loc is BrowseLocation.Root) null else BrowserServices.directoryCache.getFolder(loc.pathKey)
         if (loc is BrowseLocation.Root) {
@@ -631,8 +664,13 @@ class RemoteBrowserFragment : Fragment() {
         }
         BrowserServices.folderCountLoader.invalidateRelated(loc.pathKey)
         clearRecursiveScanCache()
-        val refs = (rawItems + cachedItems.orEmpty()).flatMap { it.allThumbnailRefs() }.distinct()
-        BrowserServices.thumbnailLoader.invalidateRefs(refs)
+        if (clearThumbCache) {
+            val folderItems = rawItems + cachedItems.orEmpty()
+            val refs = folderItems.flatMap { it.allThumbnailRefs() }.distinct()
+            BrowserServices.thumbnailLoader.invalidateRefs(refs)
+            BrowserServices.videoDurationCache.removeTargets(folderItems.mapNotNull { it.playbackTarget })
+            Toast.makeText(requireContext(), R.string.browser_refresh_thumbs_cleared, Toast.LENGTH_SHORT).show()
+        }
         loadCurrentLocation(forceRefresh = true)
     }
 
@@ -640,6 +678,7 @@ class RemoteBrowserFragment : Fragment() {
         activeLoadJob?.cancel()
         clearRecursiveScanCache()
         BrowserServices.thumbnailLoader.cancelPending()
+        BrowserServices.thumbnailPrefetcher.cancelPending()
         BrowserServices.folderCountLoader.cancelPending()
         BrowserServices.videoPreviewLoader.cancelPending()
         views.contentRecycler.clearHoldState()
@@ -914,7 +953,14 @@ class RemoteBrowserFragment : Fragment() {
     private fun onBrowseItemClicked(item: BrowseItem) {
         val child = item.childLocation
         if (child != null) {
-            val ancestors = searchEntryAncestorsByItemId[item.id].orEmpty()
+            val searchAncestors = searchEntryAncestorsByItemId[item.id].orEmpty()
+            val ancestors = if (searchAncestors.isNotEmpty()) {
+                searchAncestors
+            } else if (currentLocation() is BrowseLocation.Root && FavoritesStore.isFavoritable(item)) {
+                BrowserServices.favoritesStore.ancestorTrailFor(item)
+            } else {
+                emptyList()
+            }
             if (searchActive) {
                 closeSearch()
             }
@@ -922,7 +968,7 @@ class RemoteBrowserFragment : Fragment() {
             views.contentRecycler.clearHoldState()
             pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
             for (ancestor in ancestors) {
-                if (breadcrumb.lastOrNull()?.pathKey != ancestor.pathKey) {
+                if (breadcrumb.lastOrNull()?.pathKey != ancestor.pathKey && ancestor.pathKey != child.pathKey) {
                     breadcrumb += ancestor
                 }
             }
@@ -989,11 +1035,13 @@ class RemoteBrowserFragment : Fragment() {
         }
 
         searchEntryAncestorsByItemId.clear()
+        val isRoot = currentLocation() is BrowseLocation.Root
+        val favoritesAtRoot = if (isRoot) BrowserServices.favoritesStore.listItems() else emptyList()
         val displayList: List<BrowseItem> = if (searchActive) {
             val baseEntries = if (searchRecurse) {
                 recursiveEntries
             } else {
-                BrowseSorter.sort(rawItems, resolved.spec).map { SearchableEntry(it) }
+                (favoritesAtRoot + BrowseSorter.sort(rawItems, resolved.spec)).map { SearchableEntry(it) }
             }
             val matched = DirectorySearchEngine.filterAndRank(baseEntries, searchQuery)
             matched.map { entry ->
@@ -1006,6 +1054,8 @@ class RemoteBrowserFragment : Fragment() {
                     entry.item
                 }
             }
+        } else if (isRoot) {
+            favoritesAtRoot + BrowseSorter.sort(rawItems, resolved.spec)
         } else {
             BrowseSorter.sort(rawItems, resolved.spec)
         }
@@ -1029,13 +1079,26 @@ class RemoteBrowserFragment : Fragment() {
 
         rebuildFastJumpRail()
 
-        if (uiMode == BrowserUiMode.TV) {
+        if (!loading && displayList.isNotEmpty()) {
+            BrowserServices.thumbnailPrefetcher.setFolderItems(displayList)
+            BrowserServices.folderCountLoader.setBackgroundLocations(
+                displayList.mapNotNull { if (it.kind == ItemKind.FOLDER) it.childLocation else null },
+            )
             BrowserServices.videoPreviewLoader.setFolderItems(displayList)
+        } else {
+            BrowserServices.thumbnailPrefetcher.cancelPending()
+            BrowserServices.videoPreviewLoader.cancelPending()
         }
 
         val locKey = currentLocation().pathKey
         itemAdapter.submitList(displayList) {
             if (!isAdded || locKey != currentLocation().pathKey) return@submitList
+            if (pendingScrollToTopOnSearch) {
+                pendingScrollToTopOnSearch = false
+                if (displayList.isNotEmpty()) {
+                    views.contentRecycler.scrollToPosition(0)
+                }
+            }
             if (uiMode != BrowserUiMode.TV) {
                 pendingFocusMode = PendingFocusMode.NONE
                 return@submitList
@@ -1393,21 +1456,71 @@ class RemoteBrowserFragment : Fragment() {
         helper.create().show()
     }
 
+    private fun toggleFavorite(item: BrowseItem, showToast: Boolean): Boolean {
+        val ancestorTrail = if (currentLocation() is BrowseLocation.Root) {
+            emptyList()
+        } else {
+            breadcrumb.drop(1) + searchEntryAncestorsByItemId[item.id].orEmpty()
+        }
+        val nowFavorited = BrowserServices.favoritesStore.toggle(item, ancestorTrail)
+        if (showToast) {
+            Toast.makeText(
+                requireContext(),
+                if (nowFavorited) R.string.browser_favorite_added else R.string.browser_favorite_removed,
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        if (currentLocation() is BrowseLocation.Root) {
+            pendingFocusMode = PendingFocusMode.KEEP_CURRENT
+            refreshDisplayedSort()
+        } else {
+            itemAdapter.notifyFavoriteUpdated(FavoritesStore.keyOf(item))
+        }
+        return nowFavorited
+    }
+
     private fun showFilePreviewModal(item: BrowseItem) {
         val ctx = requireContext()
         val dlgBinding = DialogFilePreviewBinding.inflate(LayoutInflater.from(ctx))
         dlgBinding.previewTitleView.text = item.name
         dlgBinding.previewPlaceholderIcon.setImageResource(
             when (item.kind) {
+                ItemKind.FOLDER -> R.drawable.ic_folder_white_48dp
                 ItemKind.AUDIO -> R.drawable.ic_music_note_24
                 else -> R.drawable.ic_movie_24
             },
         )
 
+        fun updateFavoriteButton(isFav: Boolean) {
+            dlgBinding.previewFavoriteBtn.setImageResource(
+                if (isFav) R.drawable.ic_star_filled_24 else R.drawable.ic_star_outline_24,
+            )
+            val desc = getString(if (isFav) R.string.browser_favorite_remove else R.string.browser_favorite_add)
+            dlgBinding.previewFavoriteBtn.contentDescription = desc
+            TooltipCompat.setTooltipText(dlgBinding.previewFavoriteBtn, desc)
+        }
+        updateFavoriteButton(BrowserServices.favoritesStore.isFavorite(item))
+        dlgBinding.previewFavoriteBtn.setOnClickListener {
+            val nowFav = toggleFavorite(item, showToast = false)
+            updateFavoriteButton(nowFav)
+        }
+
         val metaLines = mutableListOf<String>()
         item.subtitle?.takeIf { it.isNotBlank() }?.let { metaLines += it }
         val details = mutableListOf<String>()
-        if (item.sizeBytes > 0L) {
+        if (item.kind == ItemKind.FOLDER) {
+            item.childLocation?.pathKey?.let { key ->
+                BrowserServices.folderCountLoader.getCached(key)?.let { count ->
+                    details += FolderCountFormatter.format(count)
+                }
+            }
+        }
+        if (!item.isContainer) {
+            item.playbackTarget?.let { BrowserServices.videoDurationCache.get(it) }?.takeIf { it > 0 }?.let { dur ->
+                details += VideoDurationCache.formatDuration(dur)
+            }
+        }
+        if (!item.isContainer && item.sizeBytes > 0L) {
             details += Formatter.formatShortFileSize(ctx, item.sizeBytes)
         }
         if (item.lastModifiedMs > 0L) {
@@ -1502,13 +1615,18 @@ class RemoteBrowserFragment : Fragment() {
             }
         }
 
+        val actionLabel = if (item.isContainer) R.string.browser_preview_open else R.string.browser_preview_play
+        dlgBinding.previewActionBtn.setText(actionLabel)
         val dialog = AlertDialog.Builder(ctx)
             .setView(dlgBinding.root)
-            .setPositiveButton(R.string.browser_preview_play) { _, _ ->
-                onBrowseItemClicked(item)
-            }
-            .setNegativeButton(R.string.browser_preview_close, null)
             .create()
+        dlgBinding.previewCloseBtn.setOnClickListener {
+            dialog.dismiss()
+        }
+        dlgBinding.previewActionBtn.setOnClickListener {
+            dialog.dismiss()
+            onBrowseItemClicked(item)
+        }
         dialog.setOnDismissListener {
             cancelFlag.set(true)
             previewJob?.cancel()
@@ -1550,7 +1668,8 @@ class RemoteBrowserFragment : Fragment() {
 
     companion object {
         private const val MENU_REFRESH = 1
-        private const val MENU_OPEN_URL = 2
-        private const val MENU_SETTINGS = 3
+        private const val MENU_REFRESH_THUMBS = 2
+        private const val MENU_OPEN_URL = 3
+        private const val MENU_SETTINGS = 4
     }
 }

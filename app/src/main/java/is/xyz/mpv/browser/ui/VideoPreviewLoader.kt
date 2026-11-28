@@ -26,6 +26,8 @@ class VideoPreviewLoader(
     private val isFrameSuppressed: (ThumbnailRef.VideoFrame) -> Boolean = { false },
     private val isHigherPriorityIdle: () -> Boolean,
     private val awaitHigherPriorityIdle: suspend (Long) -> Unit,
+    private val isFocusedPriorityIdle: () -> Boolean = isHigherPriorityIdle,
+    private val awaitFocusedPriorityIdle: suspend (Long) -> Unit = awaitHigherPriorityIdle,
     private val settleMs: Long = DEFAULT_SETTLE_MS,
     private val focusPreemptDelayMs: Long = DEFAULT_FOCUS_PREEMPT_DELAY_MS,
     workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -160,7 +162,11 @@ class VideoPreviewLoader(
                 delay(settleMs)
             }
             while (currentCoroutineContext().isActive) {
-                awaitPriorityIdle()
+                val headIsFocused = synchronized(queueLock) {
+                    val head = pendingQueue.firstOrNull()
+                    head != null && head.itemId == focusedItemId
+                }
+                awaitPriorityIdle(forFocusedItem = headIsFocused)
                 currentCoroutineContext().ensureActive()
 
                 val step = synchronized(queueLock) {
@@ -222,12 +228,21 @@ class VideoPreviewLoader(
         }
     }
 
-    private suspend fun awaitPriorityIdle() {
+    private suspend fun awaitPriorityIdle(forFocusedItem: Boolean) {
         while (true) {
             folderLoadActive.first { !it }
-            awaitHigherPriorityIdle(settleMs)
-            if (!folderLoadActive.value && isHigherPriorityIdle()) {
-                return
+            if (forFocusedItem) {
+                awaitFocusedPriorityIdle(settleMs)
+                if (!folderLoadActive.value && isFocusedPriorityIdle()) return
+            } else {
+                awaitHigherPriorityIdle(settleMs)
+                val becameFocused = synchronized(queueLock) {
+                    val head = pendingQueue.firstOrNull()
+                    head != null && head.itemId == focusedItemId
+                }
+                if (!folderLoadActive.value && (isHigherPriorityIdle() || (becameFocused && isFocusedPriorityIdle()))) {
+                    return
+                }
             }
         }
     }

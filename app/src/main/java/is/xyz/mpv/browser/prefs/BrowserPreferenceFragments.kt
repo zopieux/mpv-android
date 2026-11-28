@@ -6,6 +6,7 @@ import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import `is`.xyz.mpv.R
 import `is`.xyz.mpv.browser.BrowserServices
+import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.SortField
 import `is`.xyz.mpv.browser.model.SortOrder
 import `is`.xyz.mpv.browser.model.SortSpec
@@ -137,6 +138,7 @@ class SavedSmbCredentialsPreference : PreferenceFragmentCompat() {
                             BrowserServices.smbCredentialStore.forgetAll()
                             BrowserServices.smbClient.invalidateAllSessions()
                             BrowserServices.directoryCache.clearAll()
+                            BrowserServices.folderCountLoader.invalidateRelated(BrowseLocation.Root.pathKey)
                             rebuildList()
                         }
                         .setNegativeButton(R.string.dialog_no, null)
@@ -167,6 +169,7 @@ class SavedSmbCredentialsPreference : PreferenceFragmentCompat() {
                                 BrowserServices.smbCredentialStore.forget(entry.serverKey)
                                 BrowserServices.smbClient.invalidateAllSessions()
                                 BrowserServices.directoryCache.clearAll()
+                                BrowserServices.folderCountLoader.invalidateRelated(BrowseLocation.Root.pathKey)
                                 rebuildList()
                             }
                             .setNegativeButton(R.string.dialog_no, null)

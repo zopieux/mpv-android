@@ -11,6 +11,7 @@ import `is`.xyz.mpv.browser.model.FolderCount
 import `is`.xyz.mpv.browser.model.FolderCountFormatter
 import `is`.xyz.mpv.browser.model.Protocol
 import `is`.xyz.mpv.browser.model.RemoteServer
+import `is`.xyz.mpv.browser.prefs.InMemoryKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.ui.DefaultFolderListingSource
@@ -348,5 +349,78 @@ class FolderCountLoaderTest {
         assertEquals(parentCount, parentCount2)
         assertEquals(1, scanCounts[childA.pathKey])
         assertEquals(1, scanCounts[emptyLeaf.pathKey])
+    }
+
+    @Test
+    fun persistsFolderCountsAcrossRestartAndInvalidatesRelatedSubtree() = runBlocking {
+        val srv = RemoteServer("s1", "NAS", Protocol.SMB, "127.0.0.1", 445)
+        val parent = BrowseLocation.SmbFolder(srv, "Share", "Parent", "Parent")
+        val childA = parent.child("A")
+        val emptyLeaf = childA.child("EmptyLeaf")
+        val kv = InMemoryKeyValueStore()
+
+        val source = FolderListingSource { loc, _ ->
+            when (loc.pathKey) {
+                parent.pathKey -> FolderScanResult(1, listOf(childA))
+                childA.pathKey -> FolderScanResult(0, listOf(emptyLeaf))
+                emptyLeaf.pathKey -> FolderScanResult(0, emptyList())
+                else -> null
+            }
+        }
+        val loader = FolderCountLoader(
+            listingSource = source,
+            isThumbsIdle = { true },
+            awaitThumbsIdle = { },
+            store = kv,
+            settleMs = 0L,
+            workerDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        val done = CompletableDeferred<FolderCount>()
+        val listener: (String, FolderCount) -> Unit = { k, c ->
+            if (k == parent.pathKey) done.complete(c)
+        }
+        loader.addListener(listener)
+        loader.request(parent)
+        val parentCount = done.await()
+        loader.removeListener(listener)
+        assertEquals(FolderCount(fileCount = 1, folderCount = 2, truncated = false), parentCount)
+
+        val failingSource = FolderListingSource { _, _ ->
+            throw AssertionError("Should not rescan persisted folders")
+        }
+        val reloaded = FolderCountLoader(
+            listingSource = failingSource,
+            isThumbsIdle = { true },
+            awaitThumbsIdle = { },
+            store = kv,
+            settleMs = 0L,
+            workerDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        assertEquals(parentCount, reloaded.getCached(parent.pathKey))
+        assertEquals(FolderCount(fileCount = 0, folderCount = 1, truncated = false), reloaded.getCached(childA.pathKey))
+        assertEquals(FolderCount(fileCount = 0, folderCount = 0, truncated = false), reloaded.getCached(emptyLeaf.pathKey))
+        assertTrue(reloaded.getCached(childA.pathKey)!!.isUseless)
+        assertTrue(reloaded.getCached(emptyLeaf.pathKey)!!.isUseless)
+
+        reloaded.request(parent)
+        reloaded.awaitIdle(settleMs = 0L)
+
+        reloaded.invalidateRelated(parent.pathKey)
+        val afterInvalidation = FolderCountLoader(
+            listingSource = failingSource,
+            isThumbsIdle = { true },
+            awaitThumbsIdle = { },
+            store = kv,
+            settleMs = 0L,
+            workerDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        assertEquals(null, afterInvalidation.getCached(parent.pathKey))
+        assertEquals(null, afterInvalidation.getCached(childA.pathKey))
+        assertEquals(null, afterInvalidation.getCached(emptyLeaf.pathKey))
     }
 }

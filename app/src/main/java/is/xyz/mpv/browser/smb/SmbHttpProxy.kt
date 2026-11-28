@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class SmbHttpProxy(
     private val smbClient: SmbClient,
@@ -37,6 +38,8 @@ class SmbHttpProxy(
         val path: String,
         val sizeBytes: Long,
         val creds: SmbCredentials,
+        val maxTotalBytes: Long = Long.MAX_VALUE,
+        val bytesServed: AtomicLong = AtomicLong(0L),
     )
 
     private val entries = object : LinkedHashMap<String, RegisteredEntry>(64, 0.75f, true) {
@@ -75,10 +78,22 @@ class SmbHttpProxy(
         return buildStreamUrl(ensureStarted(), token, path)
     }
 
-    // Isolated map so transient thumbnail extractions never evict active player URLs.
-    fun registerTemporary(target: PlaybackTarget.SmbFile, creds: SmbCredentials): TemporaryStream {
+    // Isolated map so transient thumbnail extractions never evict active player URLs,
+    // and cap total bytes so malformed containers cannot force a full-file download over SMB.
+    fun registerTemporary(
+        target: PlaybackTarget.SmbFile,
+        creds: SmbCredentials,
+        maxTotalBytes: Long = MAX_TEMP_STREAM_BYTES,
+    ): TemporaryStream {
         val token = UUID.randomUUID().toString()
-        tempEntries[token] = RegisteredEntry(target.server, target.share, target.path, target.sizeBytes, creds)
+        tempEntries[token] = RegisteredEntry(
+            server = target.server,
+            share = target.share,
+            path = target.path,
+            sizeBytes = target.sizeBytes,
+            creds = creds,
+            maxTotalBytes = maxTotalBytes,
+        )
         val url = try {
             buildStreamUrl(ensureStarted(), token, target.path)
         } catch (t: Throwable) {
@@ -188,9 +203,17 @@ class SmbHttpProxy(
                         var pos = start
                         var remaining = contentLength
                         while (remaining > 0L) {
+                            if (entry.maxTotalBytes < Long.MAX_VALUE && entry.bytesServed.get() >= entry.maxTotalBytes) {
+                                break
+                            }
                             val toRead = minOf(buf.size.toLong(), remaining).toInt()
                             val n = opened.file.read(buf, pos, 0, toRead)
                             if (n <= 0) break
+                            if (entry.maxTotalBytes < Long.MAX_VALUE &&
+                                entry.bytesServed.addAndGet(n.toLong()) > entry.maxTotalBytes
+                            ) {
+                                break
+                            }
                             out.write(buf, 0, n)
                             pos += n
                             remaining -= n
@@ -243,6 +266,7 @@ class SmbHttpProxy(
     companion object {
         private const val MAX_ENTRIES = 64
         private const val STREAM_BUFFER_SIZE = 131072
+        private const val MAX_TEMP_STREAM_BYTES = 16L * 1024L * 1024L
 
         private fun isExpectedDisconnect(t: Throwable): Boolean {
             var cur: Throwable? = t

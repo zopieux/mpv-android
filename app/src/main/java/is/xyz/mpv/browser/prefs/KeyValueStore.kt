@@ -19,6 +19,28 @@ interface KeyValueStore {
     fun putString(key: String, value: String)
     fun remove(key: String)
     fun allKeys(): Set<String>
+
+    fun getAll(): Map<String, String> = buildMap {
+        for (k in allKeys()) {
+            getString(k)?.let { put(k, it) }
+        }
+    }
+
+    fun putAll(entries: Map<String, String>) {
+        for ((k, v) in entries) {
+            putString(k, v)
+        }
+    }
+
+    fun removeAll(keys: Collection<String>) {
+        for (k in keys) {
+            remove(k)
+        }
+    }
+
+    fun clear() {
+        removeAll(allKeys().toList())
+    }
 }
 
 class SharedPreferencesKeyValueStore(
@@ -35,6 +57,34 @@ class SharedPreferencesKeyValueStore(
     }
 
     override fun allKeys(): Set<String> = prefs.all.keys.toSet()
+
+    override fun getAll(): Map<String, String> = buildMap {
+        for ((k, v) in prefs.all) {
+            if (v is String) put(k, v)
+        }
+    }
+
+    override fun putAll(entries: Map<String, String>) {
+        if (entries.isEmpty()) return
+        val editor = prefs.edit()
+        for ((k, v) in entries) {
+            editor.putString(k, v)
+        }
+        editor.apply()
+    }
+
+    override fun removeAll(keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val editor = prefs.edit()
+        for (k in keys) {
+            editor.remove(k)
+        }
+        editor.apply()
+    }
+
+    override fun clear() {
+        prefs.edit().clear().apply()
+    }
 }
 
 class InMemoryKeyValueStore : KeyValueStore {
@@ -51,6 +101,22 @@ class InMemoryKeyValueStore : KeyValueStore {
     }
 
     override fun allKeys(): Set<String> = map.keys.toSet()
+
+    override fun getAll(): Map<String, String> = map.toMap()
+
+    override fun putAll(entries: Map<String, String>) {
+        map.putAll(entries)
+    }
+
+    override fun removeAll(keys: Collection<String>) {
+        for (k in keys) {
+            map.remove(k)
+        }
+    }
+
+    override fun clear() {
+        map.clear()
+    }
 }
 
 interface SecretCipher {

@@ -439,7 +439,13 @@ jni_func(jintArray, extractVideoThumbnail, jstring jurl, jint max_width, jint ma
     );
     if (!res.sws) return NULL;
 
-    std::vector<jint> out_buf(static_cast<size_t>(2 + out_w * out_h));
+    jint duration_sec = 0;
+    if (duration_us > 0) {
+        int64_t rounded = (duration_us + 500000LL) / 1000000LL;
+        duration_sec = static_cast<jint>(std::min<int64_t>(INT32_MAX, std::max<int64_t>(0, rounded)));
+    }
+
+    std::vector<jint> out_buf(static_cast<size_t>(3 + out_w * out_h));
     out_buf[0] = out_w;
     out_buf[1] = out_h;
     uint8_t *dst_p[4] = { reinterpret_cast<uint8_t *>(out_buf.data() + 2), NULL, NULL, NULL };
@@ -447,6 +453,7 @@ jni_func(jintArray, extractVideoThumbnail, jstring jurl, jint max_width, jint ma
     if (sws_scale(res.sws, res.frame->data, res.frame->linesize, 0, res.frame->height, dst_p, dst_stride) <= 0) {
         return NULL;
     }
+    out_buf[static_cast<size_t>(2 + out_w * out_h)] = duration_sec;
 
     jintArray result = env->NewIntArray(static_cast<jsize>(out_buf.size()));
     if (!result) return NULL;

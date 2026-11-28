@@ -236,6 +236,9 @@ class BrowserRecyclerView @JvmOverloads constructor(
             KeyEvent.KEYCODE_DPAD_LEFT -> {
                 val pos = currentFocusedPosition()
                 if (pos != NO_POSITION && pos % spanCount == 0) {
+                    if (spanCount > 1 && pos > 0) {
+                        scrollToAndFocus(pos - 1, alignTop = false)
+                    }
                     true
                 } else {
                     super.dispatchKeyEvent(event)

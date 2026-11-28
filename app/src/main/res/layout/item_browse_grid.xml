@@ -28,6 +28,18 @@
             android:layout_gravity="center"
             android:contentDescription="@null" />
 
+        <ImageView
+            android:id="@+id/favoriteStarView"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="5dp"
+            android:background="#99000000"
+            android:contentDescription="@null"
+            android:padding="2dp"
+            android:src="@drawable/ic_star_filled_24"
+            android:visibility="gone" />
+
         <TextView
             android:id="@+id/badgeView"
             android:layout_width="wrap_content"

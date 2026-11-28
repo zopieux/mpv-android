@@ -15,10 +15,12 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import `is`.xyz.mpv.R
+import `is`.xyz.mpv.browser.cache.VideoDurationCache
 import `is`.xyz.mpv.browser.model.BrowseItem
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.FolderCount
 import `is`.xyz.mpv.browser.model.ItemKind
+import `is`.xyz.mpv.browser.prefs.FavoritesStore
 import `is`.xyz.mpv.browser.prefs.LayoutMode
 import `is`.xyz.mpv.databinding.ItemBrowseGridBinding
 import `is`.xyz.mpv.databinding.ItemBrowseListBinding
@@ -32,6 +34,8 @@ class BrowseItemAdapter(
     private val onItemClick: (BrowseItem) -> Unit,
     private val onItemFocused: (Int, BrowseItem) -> Unit = { _, _ -> },
     private val onItemLongClick: ((BrowseItem) -> Boolean)? = null,
+    private val isFavorite: (BrowseItem) -> Boolean = { false },
+    private val videoDurationProvider: (BrowseItem) -> Int? = { null },
     private val enablePreviewCycling: Boolean = false,
 ) : ListAdapter<BrowseItem, BrowseItemAdapter.ItemHolder>(DIFF) {
 
@@ -52,15 +56,18 @@ class BrowseItemAdapter(
         val inflater = LayoutInflater.from(parent.context)
         return if (viewType == VIEW_TYPE_GRID) {
             val b = ItemBrowseGridBinding.inflate(inflater, parent, false)
-            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, 320, 180)
+            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, b.favoriteStarView, 320, 180)
         } else {
             val b = ItemBrowseListBinding.inflate(inflater, parent, false)
-            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, 144, 96)
+            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, null, 144, 96)
         }
     }
 
     override fun onBindViewHolder(holder: ItemHolder, position: Int, payloads: MutableList<Any>) {
-        if (payloads.contains(PAYLOAD_FOLDER_COUNT)) {
+        if (payloads.contains(PAYLOAD_FOLDER_COUNT) ||
+            payloads.contains(PAYLOAD_FAVORITE) ||
+            payloads.contains(PAYLOAD_VIDEO_DURATION)
+        ) {
             bindFolderMetaAndState(holder, getItem(position), triggerRequest = false)
             return
         }
@@ -219,6 +226,23 @@ class BrowseItemAdapter(
         }
     }
 
+    fun notifyFavoriteUpdated(favoriteKey: String) {
+        currentList.forEachIndexed { idx, item ->
+            if (FavoritesStore.keyOf(item) == favoriteKey) {
+                notifyItemChanged(idx, PAYLOAD_FAVORITE)
+            }
+        }
+    }
+
+    fun notifyVideoDurationUpdated(durationKey: String) {
+        currentList.forEachIndexed { idx, item ->
+            val target = item.playbackTarget ?: return@forEachIndexed
+            if (VideoDurationCache.keyOf(target) == durationKey) {
+                notifyItemChanged(idx, PAYLOAD_VIDEO_DURATION)
+            }
+        }
+    }
+
     fun requestVisibleFolderCounts(recyclerView: RecyclerView) {
         val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
         val first = lm.findFirstVisibleItemPosition()
@@ -283,6 +307,9 @@ class BrowseItemAdapter(
             }
         }
 
+        val favorited = isFavorite(item)
+        holder.favoriteStarView?.visibility = if (favorited) View.VISIBLE else View.GONE
+
         val contentAlpha = if (folderCount?.isUseless == true) USELESS_FOLDER_ALPHA else 1.0f
         // Apply dimming to child views rather than itemView because DefaultItemAnimator overwrites itemView.alpha on add.
         holder.thumbView.alpha = contentAlpha
@@ -290,8 +317,10 @@ class BrowseItemAdapter(
         holder.badgeView.alpha = contentAlpha
         holder.titleView.alpha = contentAlpha
         holder.metaView.alpha = contentAlpha
+        holder.favoriteStarView?.alpha = contentAlpha
 
-        val metaText = buildMetadata(holder.root.context, item, folderCount, holder.metaView.textSize)
+        val showInlineStar = favorited && holder.favoriteStarView == null
+        val metaText = buildMetadata(holder.root.context, item, folderCount, holder.metaView.textSize, showInlineStar)
         holder.metaView.text = metaText
         holder.metaView.visibility = if (metaText.isEmpty()) View.GONE else View.VISIBLE
     }
@@ -301,6 +330,7 @@ class BrowseItemAdapter(
         item: BrowseItem,
         folderCount: FolderCount?,
         textSizePx: Float,
+        showInlineStar: Boolean,
     ): CharSequence {
         if (item.kind == ItemKind.SERVER || item.kind == ItemKind.STORAGE) {
             return item.subtitle.orEmpty()
@@ -318,6 +348,12 @@ class BrowseItemAdapter(
             appendSep()
             appendCompactFolderCount(sb, ctx, folderCount, textSizePx)
         }
+        if (!item.isContainer) {
+            videoDurationProvider(item)?.takeIf { it > 0 }?.let { dur ->
+                appendSep()
+                sb.append(VideoDurationCache.formatDuration(dur))
+            }
+        }
         if (!item.isContainer && item.sizeBytes > 0L) {
             appendSep()
             sb.append(Formatter.formatShortFileSize(ctx, item.sizeBytes))
@@ -325,6 +361,10 @@ class BrowseItemAdapter(
         if (item.lastModifiedMs > 0L) {
             appendSep()
             sb.append(dateFormatter.format(Date(item.lastModifiedMs)))
+        }
+        if (showInlineStar) {
+            if (sb.isNotEmpty()) sb.append("  ")
+            appendInlineIcon(sb, ctx, R.drawable.ic_meta_star_12, textSizePx, withLeadingThinSpace = false)
         }
         return sb
     }
@@ -360,11 +400,14 @@ class BrowseItemAdapter(
         ctx: android.content.Context,
         drawableRes: Int,
         textSizePx: Float,
+        withLeadingThinSpace: Boolean = true,
     ) {
         val drawable = ContextCompat.getDrawable(ctx, drawableRes)?.mutate() ?: return
         val size = (textSizePx * 0.95f).roundToInt().coerceAtLeast(1)
         drawable.setBounds(0, 0, size, size)
-        sb.append('\u2009')
+        if (withLeadingThinSpace) {
+            sb.append('\u2009')
+        }
         val start = sb.length
         sb.append('\uFFFC')
         sb.setSpan(ImageSpan(drawable, ImageSpan.ALIGN_BASELINE), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -377,6 +420,7 @@ class BrowseItemAdapter(
         val badgeView: TextView,
         val titleView: TextView,
         val metaView: TextView,
+        val favoriteStarView: ImageView?,
         val thumbWidth: Int,
         val thumbHeight: Int,
         var boundFolderPathKey: String? = null,
@@ -390,6 +434,8 @@ class BrowseItemAdapter(
         private const val VIEW_TYPE_GRID = 1
         private const val VIEW_TYPE_LIST = 2
         private const val PAYLOAD_FOLDER_COUNT = "folder_count"
+        private const val PAYLOAD_FAVORITE = "favorite"
+        private const val PAYLOAD_VIDEO_DURATION = "video_duration"
         private const val PREVIEW_CYCLE_START_DELAY_MS = 600L
         private const val PREVIEW_CYCLE_INTERVAL_MS = 1_500L
         private const val USELESS_FOLDER_ALPHA = 0.42f

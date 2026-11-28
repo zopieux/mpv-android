@@ -9,6 +9,7 @@ import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.ItemKind
 import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.ThumbnailRef
+import `is`.xyz.mpv.browser.prefs.InMemoryKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
@@ -431,50 +432,16 @@ class VideoThumbnailFallbackTest {
                 }
             }
         }
+        val failureStore = InMemoryKeyValueStore()
+        val diskDir = tmp.newFolder("thumbs-transient")
         val loader = ThumbnailLoader(
             fetcher = ThumbnailFetcher(SmbClient()) { null },
-            diskCacheDir = tmp.newFolder("thumbs-transient"),
+            diskCacheDir = diskDir,
             videoGenerator = generator,
+            failureStore = failureStore,
             clockMs = { nowMs },
         )
 
-        val transientItem = BrowseItem(
-            id = "t1",
-            name = "transient.mkv",
-            kind = ItemKind.VIDEO,
-            playbackTarget = PlaybackTarget.DirectUrl("http://127.0.0.1/transient.mkv", "transient.mkv"),
-        )
-        assertNull(loader.resolveBytes(transientItem.thumbnail, transientItem.fallbackVideoThumbnail()))
-        assertEquals(1, calls.get())
-
-        succeedTransient = true
-        nowMs += 5_000L
-        assertNull(loader.resolveBytes(transientItem.thumbnail, transientItem.fallbackVideoThumbnail()))
-        assertEquals("Should respect 15s retry cooldown on same folder", 1, calls.get())
-
-        loader.cancelPending()
-        val afterNav = loader.resolveBytes(transientItem.thumbnail, transientItem.fallbackVideoThumbnail())
-        assertNotNull(afterNav)
-        assertEquals("OK-TRANSIENT", String(afterNav!!.second))
-        assertEquals(2, calls.get())
-
-        val cooldownItem = BrowseItem(
-            id = "t2",
-            name = "transient.mkv",
-            kind = ItemKind.VIDEO,
-            playbackTarget = PlaybackTarget.DirectUrl("http://127.0.0.1/transient2.mkv", "transient.mkv"),
-        )
-        succeedTransient = false
-        assertNull(loader.resolveBytes(cooldownItem.thumbnail, cooldownItem.fallbackVideoThumbnail()))
-        assertEquals(3, calls.get())
-        succeedTransient = true
-        nowMs += 15_001L
-        val afterCooldown = loader.resolveBytes(cooldownItem.thumbnail, cooldownItem.fallbackVideoThumbnail())
-        assertNotNull(afterCooldown)
-        assertEquals("OK-TRANSIENT", String(afterCooldown!!.second))
-        assertEquals(4, calls.get())
-
-        succeedTransient = false
         val permItem = BrowseItem(
             id = "p1",
             name = "perm.mkv",
@@ -482,20 +449,32 @@ class VideoThumbnailFallbackTest {
             playbackTarget = PlaybackTarget.DirectUrl("http://127.0.0.1/perm.mkv", "perm.mkv"),
         )
         assertNull(loader.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail()))
-        nowMs += 20_000L
-        assertNull(loader.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail()))
-        assertEquals(6, calls.get())
+        assertEquals(1, calls.get())
 
         succeedTransient = true
         nowMs += 60_000L
         loader.cancelPending()
         assertNull(loader.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail()))
-        assertEquals("Permanent failure should not retry even after cooldown and cancelPending", 6, calls.get())
+        for (frame in permItem.previewVideoThumbnails()) {
+            assertTrue("All 5 seek fractions must be suppressed after target failure", loader.isVideoFrameSuppressed(frame))
+        }
+        assertEquals("Failed video must not retry across scroll, cancelPending, or preview frames", 1, calls.get())
 
-        loader.invalidateRefs(permItem.allThumbnailRefs())
-        val afterRefresh = loader.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail())
+        // Reloading a fresh ThumbnailLoader with the same failureStore still suppresses the failed video.
+        val reloaded = ThumbnailLoader(
+            fetcher = ThumbnailFetcher(SmbClient()) { null },
+            diskCacheDir = diskDir,
+            videoGenerator = generator,
+            failureStore = failureStore,
+            clockMs = { nowMs },
+        )
+        assertNull(reloaded.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail()))
+        assertEquals("Persisted failure must survive app restart", 1, calls.get())
+
+        reloaded.invalidateRefs(permItem.allThumbnailRefs())
+        val afterRefresh = reloaded.resolveBytes(permItem.thumbnail, permItem.fallbackVideoThumbnail())
         assertNotNull(afterRefresh)
         assertEquals("OK-PERM-INVALIDATED", String(afterRefresh!!.second))
-        assertEquals(7, calls.get())
+        assertEquals(2, calls.get())
     }
 }

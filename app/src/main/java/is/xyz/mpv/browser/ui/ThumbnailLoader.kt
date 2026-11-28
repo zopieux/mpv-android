@@ -8,7 +8,10 @@ import android.view.View
 import android.widget.ImageView
 import `is`.xyz.mpv.R
 import `is`.xyz.mpv.browser.cache.ThumbnailDiskCache
+import `is`.xyz.mpv.browser.cache.VideoDurationCache
+import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.ThumbnailRef
+import `is`.xyz.mpv.browser.prefs.KeyValueStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +37,8 @@ class ThumbnailLoader(
     diskCacheDir: File,
     val diskCache: ThumbnailDiskCache = ThumbnailDiskCache(diskCacheDir),
     private val videoGenerator: VideoThumbnailGenerator? = null,
+    private val videoDurationCache: VideoDurationCache? = null,
+    private val failureStore: KeyValueStore? = null,
     maxVideoGenConcurrency: Int = 2,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -45,11 +50,6 @@ class ThumbnailLoader(
         val cancelFlag: AtomicBoolean,
     )
 
-    private data class VideoFailureState(
-        val attempts: Int,
-        val retryAfterMs: Long,
-    )
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val primaryFetchSemaphore = Semaphore(4)
     private val videoGenSemaphore = Semaphore(maxVideoGenConcurrency.coerceAtLeast(1))
@@ -58,8 +58,16 @@ class ThumbnailLoader(
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
     private val missingCache = ConcurrentHashMap<String, Boolean>()
-    private val videoFailures = ConcurrentHashMap<String, VideoFailureState>()
+    private val failedVideoTargets = ConcurrentHashMap.newKeySet<String>()
     private val inFlightCount = MutableStateFlow(0)
+
+    init {
+        failureStore?.getAll()?.keys?.forEach { fullKey ->
+            if (fullKey.startsWith(FAILURE_KEY_PREFIX)) {
+                failedVideoTargets.add(fullKey.removePrefix(FAILURE_KEY_PREFIX))
+            }
+        }
+    }
 
     val isIdle: Boolean
         get() = inFlightCount.value == 0
@@ -80,13 +88,6 @@ class ThumbnailLoader(
             it.remove()
         }
         scope.coroutineContext.cancelChildren()
-        // Allow transient video failures to retry immediately upon returning to a folder.
-        val failIt = videoFailures.entries.iterator()
-        while (failIt.hasNext()) {
-            if (failIt.next().value.attempts < MAX_VIDEO_ATTEMPTS) {
-                failIt.remove()
-            }
-        }
     }
 
     fun cancel(imageView: ImageView) {
@@ -97,9 +98,22 @@ class ThumbnailLoader(
         imageView.setTag(R.id.placeholderIcon, null)
     }
 
-    private fun isVideoSuppressed(key: String): Boolean {
-        val state = videoFailures[key] ?: return false
-        return state.attempts >= MAX_VIDEO_ATTEMPTS || clockMs() < state.retryAfterMs
+    private fun isVideoSuppressed(target: PlaybackTarget): Boolean =
+        failedVideoTargets.contains(VideoDurationCache.keyOf(target))
+
+    private fun recordVideoFailure(target: PlaybackTarget) {
+        val targetKey = VideoDurationCache.keyOf(target)
+        if (failedVideoTargets.add(targetKey)) {
+            failureStore?.putString(FAILURE_KEY_PREFIX + targetKey, "1")
+        }
+        videoDurationCache?.markUnavailable(target)
+    }
+
+    private fun clearVideoFailure(target: PlaybackTarget) {
+        val targetKey = VideoDurationCache.keyOf(target)
+        if (failedVideoTargets.remove(targetKey)) {
+            failureStore?.remove(FAILURE_KEY_PREFIX + targetKey)
+        }
     }
 
     fun load(
@@ -147,7 +161,7 @@ class ThumbnailLoader(
         placeholder?.visibility = View.VISIBLE
 
         val primaryExhausted = primaryKey == null || missingCache.containsKey(primaryKey)
-        val fallbackExhausted = fallbackKey == null || isVideoSuppressed(fallbackKey)
+        val fallbackExhausted = effectiveFallback == null || isVideoSuppressed(effectiveFallback.target)
         if (primaryExhausted && fallbackExhausted) {
             return
         }
@@ -230,16 +244,16 @@ class ThumbnailLoader(
             if (primaryResult != null || cancelFlag.get()) return primaryResult
         }
 
-        if (fallbackVideoRef != null && fallbackKey != null && videoGenerator != null && !isVideoSuppressed(fallbackKey)) {
+        if (fallbackVideoRef != null && fallbackKey != null && videoGenerator != null && !isVideoSuppressed(fallbackVideoRef.target)) {
             if (cancelFlag.get()) return null
             return videoGenSemaphore.withPermit {
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.get()) return@withPermit null
                 diskCache.get(fallbackKey)?.let { return@withPermit fallbackKey to it }
-                if (isVideoSuppressed(fallbackKey)) return@withPermit null
+                if (isVideoSuppressed(fallbackVideoRef.target)) return@withPermit null
 
                 val generated = try {
-                    videoGenerator.generateJpeg(
+                    videoGenerator.generate(
                         fallbackVideoRef.target,
                         GEN_MAX_WIDTH,
                         GEN_MAX_HEIGHT,
@@ -254,19 +268,19 @@ class ThumbnailLoader(
                 }
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.get()) return@withPermit null
-                if (generated != null && generated.isNotEmpty()) {
-                    videoFailures.remove(fallbackKey)
-                    diskCache.put(fallbackKey, generated)
-                    fallbackKey to generated
-                } else {
-                    val nextAttempts = (videoFailures[fallbackKey]?.attempts ?: 0) + 1
-                    val retryAfter = if (nextAttempts >= MAX_VIDEO_ATTEMPTS) {
-                        Long.MAX_VALUE
+                if (generated != null && generated.jpegBytes.isNotEmpty()) {
+                    clearVideoFailure(fallbackVideoRef.target)
+                    diskCache.put(fallbackKey, generated.jpegBytes)
+                    val dur = generated.durationSeconds
+                    if (dur != null && dur > 0) {
+                        videoDurationCache?.put(fallbackVideoRef.target, dur)
                     } else {
-                        clockMs() + VIDEO_RETRY_COOLDOWN_MS
+                        videoDurationCache?.markUnavailable(fallbackVideoRef.target)
                     }
-                    videoFailures[fallbackKey] = VideoFailureState(nextAttempts, retryAfter)
-                    Log.w(TAG, "Video thumbnail generation failed for $fallbackKey (attempt=$nextAttempts)")
+                    fallbackKey to generated.jpegBytes
+                } else {
+                    recordVideoFailure(fallbackVideoRef.target)
+                    Log.w(TAG, "Video thumbnail generation failed for $fallbackKey; cached as failed")
                     null
                 }
             }
@@ -281,8 +295,46 @@ class ThumbnailLoader(
         return diskCache.contains(key)
     }
 
+    fun isPrimaryOrFallbackCachedOrExhausted(
+        primaryRef: ThumbnailRef?,
+        fallbackVideoRef: ThumbnailRef.VideoFrame?,
+    ): Boolean {
+        val effectiveFallback = if (videoGenerator != null) fallbackVideoRef else null
+        val primaryKey = primaryRef?.let { fetcher.cacheKey(it) }
+        val fallbackKey = effectiveFallback?.let { fetcher.cacheKey(it) }
+        val needsDurationBackfill = effectiveFallback != null &&
+            videoDurationCache != null &&
+            !videoDurationCache.hasRecord(effectiveFallback.target) &&
+            !isVideoSuppressed(effectiveFallback.target)
+        if (needsDurationBackfill) return false
+        if (primaryKey != null && diskCache.contains(primaryKey)) return true
+        if (fallbackKey != null && diskCache.contains(fallbackKey)) return true
+        val primaryDone = primaryKey == null || missingCache.containsKey(primaryKey)
+        val fallbackDone = effectiveFallback == null || isVideoSuppressed(effectiveFallback.target)
+        return primaryDone && fallbackDone
+    }
+
+    suspend fun prefetchToDisk(
+        primaryRef: ThumbnailRef?,
+        fallbackVideoRef: ThumbnailRef.VideoFrame?,
+        cancelFlag: AtomicBoolean,
+    ): Boolean {
+        val effectiveFallback = if (videoGenerator != null) fallbackVideoRef else null
+        if (primaryRef == null && effectiveFallback == null) return false
+        val primaryOk = resolveBytes(primaryRef, effectiveFallback, cancelFlag) != null
+        if (!cancelFlag.get() &&
+            effectiveFallback != null &&
+            videoDurationCache != null &&
+            !videoDurationCache.hasRecord(effectiveFallback.target) &&
+            !isVideoSuppressed(effectiveFallback.target)
+        ) {
+            return generateVideoFrameToDisk(effectiveFallback, cancelFlag, forceIfMissingDuration = true) || primaryOk
+        }
+        return primaryOk
+    }
+
     fun isVideoFrameSuppressed(ref: ThumbnailRef.VideoFrame): Boolean =
-        isVideoSuppressed(fetcher.cacheKey(ref))
+        isVideoSuppressed(ref.target)
 
     /**
      * Generates a single low-priority video frame directly to disk cache without counting toward
@@ -291,19 +343,22 @@ class ThumbnailLoader(
     suspend fun generateVideoFrameToDisk(
         ref: ThumbnailRef.VideoFrame,
         cancelFlag: AtomicBoolean,
+        forceIfMissingDuration: Boolean = false,
     ): Boolean {
         val gen = videoGenerator ?: return false
         val key = fetcher.cacheKey(ref)
-        if (diskCache.get(key) != null) return true
-        if (isVideoSuppressed(key) || cancelFlag.get()) return false
+        fun needsDuration(): Boolean =
+            forceIfMissingDuration && videoDurationCache != null && !videoDurationCache.hasRecord(ref.target)
+        if (diskCache.contains(key) && !needsDuration()) return true
+        if (isVideoSuppressed(ref.target) || cancelFlag.get()) return false
         return videoGenSemaphore.withPermit {
             currentCoroutineContext().ensureActive()
             if (cancelFlag.get()) return@withPermit false
-            if (diskCache.get(key) != null) return@withPermit true
-            if (isVideoSuppressed(key)) return@withPermit false
+            if (diskCache.contains(key) && !needsDuration()) return@withPermit true
+            if (isVideoSuppressed(ref.target)) return@withPermit false
 
             val generated = try {
-                gen.generateJpeg(ref.target, GEN_MAX_WIDTH, GEN_MAX_HEIGHT, ref.seekFraction, cancelFlag)
+                gen.generate(ref.target, GEN_MAX_WIDTH, GEN_MAX_HEIGHT, ref.seekFraction, cancelFlag)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -312,18 +367,18 @@ class ThumbnailLoader(
             }
             currentCoroutineContext().ensureActive()
             if (cancelFlag.get()) return@withPermit false
-            if (generated != null && generated.isNotEmpty()) {
-                videoFailures.remove(key)
-                diskCache.put(key, generated)
+            if (generated != null && generated.jpegBytes.isNotEmpty()) {
+                clearVideoFailure(ref.target)
+                diskCache.put(key, generated.jpegBytes)
+                val dur = generated.durationSeconds
+                if (dur != null && dur > 0) {
+                    videoDurationCache?.put(ref.target, dur)
+                } else {
+                    videoDurationCache?.markUnavailable(ref.target)
+                }
                 true
             } else {
-                val nextAttempts = (videoFailures[key]?.attempts ?: 0) + 1
-                val retryAfter = if (nextAttempts >= MAX_VIDEO_ATTEMPTS) {
-                    Long.MAX_VALUE
-                } else {
-                    clockMs() + VIDEO_RETRY_COOLDOWN_MS
-                }
-                videoFailures[key] = VideoFailureState(nextAttempts, retryAfter)
+                recordVideoFailure(ref.target)
                 false
             }
         }
@@ -368,7 +423,18 @@ class ThumbnailLoader(
         val keys = refs.map { fetcher.cacheKey(it) }.toSet()
         for (key in keys) {
             missingCache.remove(key)
-            videoFailures.remove(key)
+        }
+        val clearedFailureKeys = mutableListOf<String>()
+        for (ref in refs) {
+            if (ref is ThumbnailRef.VideoFrame) {
+                val targetKey = VideoDurationCache.keyOf(ref.target)
+                if (failedVideoTargets.remove(targetKey)) {
+                    clearedFailureKeys += FAILURE_KEY_PREFIX + targetKey
+                }
+            }
+        }
+        if (clearedFailureKeys.isNotEmpty()) {
+            failureStore?.removeAll(clearedFailureKeys)
         }
         diskCache.removeAll(keys)
         val snapshot = memoryCache.snapshot() ?: emptyMap()
@@ -403,7 +469,6 @@ class ThumbnailLoader(
         private const val TAG = "ThumbnailLoader"
         private const val GEN_MAX_WIDTH = 360
         private const val GEN_MAX_HEIGHT = 240
-        private const val MAX_VIDEO_ATTEMPTS = 2
-        private const val VIDEO_RETRY_COOLDOWN_MS = 15_000L
+        private const val FAILURE_KEY_PREFIX = "vfail:"
     }
 }

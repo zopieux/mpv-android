@@ -11,6 +11,11 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class GeneratedVideoThumb(
+    val jpegBytes: ByteArray,
+    val durationSeconds: Int? = null,
+)
+
 interface VideoThumbnailGenerator {
     suspend fun generateJpeg(
         target: PlaybackTarget,
@@ -26,6 +31,16 @@ interface VideoThumbnailGenerator {
         seekFraction: Float,
         cancelFlag: AtomicBoolean,
     ): ByteArray? = generateJpeg(target, maxWidth, maxHeight, cancelFlag)
+
+    suspend fun generate(
+        target: PlaybackTarget,
+        maxWidth: Int,
+        maxHeight: Int,
+        seekFraction: Float,
+        cancelFlag: AtomicBoolean,
+    ): GeneratedVideoThumb? = generateJpeg(target, maxWidth, maxHeight, seekFraction, cancelFlag)?.let {
+        GeneratedVideoThumb(it, durationSeconds = null)
+    }
 }
 
 class FfmpegVideoThumbnailGenerator(
@@ -39,7 +54,7 @@ class FfmpegVideoThumbnailGenerator(
         maxWidth: Int,
         maxHeight: Int,
         cancelFlag: AtomicBoolean,
-    ): ByteArray? = generateJpeg(target, maxWidth, maxHeight, seekFraction, cancelFlag)
+    ): ByteArray? = generate(target, maxWidth, maxHeight, seekFraction, cancelFlag)?.jpegBytes
 
     override suspend fun generateJpeg(
         target: PlaybackTarget,
@@ -47,7 +62,15 @@ class FfmpegVideoThumbnailGenerator(
         maxHeight: Int,
         seekFraction: Float,
         cancelFlag: AtomicBoolean,
-    ): ByteArray? = withContext(Dispatchers.IO) {
+    ): ByteArray? = generate(target, maxWidth, maxHeight, seekFraction, cancelFlag)?.jpegBytes
+
+    override suspend fun generate(
+        target: PlaybackTarget,
+        maxWidth: Int,
+        maxHeight: Int,
+        seekFraction: Float,
+        cancelFlag: AtomicBoolean,
+    ): GeneratedVideoThumb? = withContext(Dispatchers.IO) {
         if (cancelFlag.get()) return@withContext null
 
         var tempStream: SmbHttpProxy.TemporaryStream? = null
@@ -68,6 +91,11 @@ class FfmpegVideoThumbnailGenerator(
             val w = payload[0]
             val h = payload[1]
             if (w <= 0 || h <= 0 || payload.size < 2 + w * h) return@withContext null
+            val durationSec = if (payload.size >= 3 + w * h && payload[2 + w * h] > 0) {
+                payload[2 + w * h]
+            } else {
+                null
+            }
 
             val bmp = Bitmap.createBitmap(payload, 2, w, w, h, Bitmap.Config.ARGB_8888)
             try {
@@ -75,7 +103,7 @@ class FfmpegVideoThumbnailGenerator(
                 if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
                     return@withContext null
                 }
-                out.toByteArray()
+                GeneratedVideoThumb(out.toByteArray(), durationSec)
             } finally {
                 bmp.recycle()
             }

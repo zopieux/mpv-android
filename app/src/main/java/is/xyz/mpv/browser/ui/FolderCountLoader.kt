@@ -7,6 +7,7 @@ import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.FolderCount
 import `is`.xyz.mpv.browser.model.ItemKind
 import `is`.xyz.mpv.browser.model.RemoteServer
+import `is`.xyz.mpv.browser.prefs.KeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.upnp.UpnpClient
@@ -97,6 +98,9 @@ class FolderCountLoader(
     private val listingSource: FolderListingSource,
     private val isThumbsIdle: () -> Boolean,
     private val awaitThumbsIdle: suspend (Long) -> Unit,
+    private val isBackgroundPriorityIdle: () -> Boolean = { true },
+    private val awaitBackgroundPriorityIdle: suspend (Long) -> Unit = { },
+    private val store: KeyValueStore? = null,
     private val maxDepth: Int = DEFAULT_MAX_DEPTH,
     private val maxDurationMs: Long = DEFAULT_MAX_DURATION_MS,
     private val settleMs: Long = DEFAULT_SETTLE_MS,
@@ -112,17 +116,32 @@ class FolderCountLoader(
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
     private val folderLoadActive = MutableStateFlow(false)
     private val busyState = MutableStateFlow(false)
+    private val visibleBusyState = MutableStateFlow(false)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val listeners = CopyOnWriteArrayList<(String, FolderCount) -> Unit>()
 
+    init {
+        store?.getAll()?.forEach { (fullKey, raw) ->
+            if (!fullKey.startsWith(STORE_KEY_PREFIX)) return@forEach
+            val decoded = decodeCount(raw) ?: return@forEach
+            cache[fullKey.removePrefix(STORE_KEY_PREFIX)] = CacheEntry.Ready(decoded)
+        }
+    }
+
     private val queueLock = Any()
     private val pendingQueue = ArrayDeque<BrowseLocation>()
+    private val backgroundQueue = ArrayDeque<BrowseLocation>()
     private var workerJob: Job? = null
     private var currentRunningPathKey: String? = null
+    private var currentRunningLocation: BrowseLocation? = null
+    private var currentRunningIsVisible: Boolean = false
     private var currentRunningJob: Job? = null
 
     val isIdle: Boolean
         get() = !busyState.value
+
+    val isVisibleIdle: Boolean
+        get() = !visibleBusyState.value
 
     suspend fun awaitIdle(settleMs: Long = 200L) {
         while (true) {
@@ -133,8 +152,19 @@ class FolderCountLoader(
         }
     }
 
+    suspend fun awaitVisibleIdle(settleMs: Long = 200L) {
+        while (true) {
+            visibleBusyState.first { !it }
+            if (settleMs <= 0L) return
+            delay(settleMs)
+            if (!visibleBusyState.value) return
+        }
+    }
+
     private fun updateBusyLocked() {
-        busyState.value = pendingQueue.isNotEmpty() || currentRunningJob != null || workerJob?.isActive == true
+        val visibleBusy = pendingQueue.isNotEmpty() || (currentRunningJob != null && currentRunningIsVisible)
+        visibleBusyState.value = visibleBusy
+        busyState.value = visibleBusy || backgroundQueue.isNotEmpty() || currentRunningJob != null || workerJob?.isActive == true
     }
 
     fun setFolderLoadActive(active: Boolean) {
@@ -153,6 +183,28 @@ class FolderCountLoader(
         listeners -= listener
     }
 
+    fun setBackgroundLocations(locations: List<BrowseLocation>) {
+        synchronized(queueLock) {
+            backgroundQueue.clear()
+            for (loc in locations) {
+                if (loc !is BrowseLocation.SmbFolder &&
+                    loc !is BrowseLocation.UpnpFolder &&
+                    loc !is BrowseLocation.LocalFolder
+                ) continue
+                val key = loc.pathKey
+                if (cache.containsKey(key)) continue
+                if (currentRunningPathKey == key) continue
+                if (pendingQueue.any { it.pathKey == key }) continue
+                if (backgroundQueue.any { it.pathKey == key }) continue
+                backgroundQueue.addLast(loc)
+            }
+            if (backgroundQueue.isNotEmpty()) {
+                ensureWorkerLocked()
+            }
+            updateBusyLocked()
+        }
+    }
+
     fun request(location: BrowseLocation) {
         if (location !is BrowseLocation.SmbFolder &&
             location !is BrowseLocation.UpnpFolder &&
@@ -160,14 +212,33 @@ class FolderCountLoader(
         ) return
         val pathKey = location.pathKey
         if (cache.containsKey(pathKey)) return
+        var bgJobToPreempt: Job? = null
         synchronized(queueLock) {
             if (cache.containsKey(pathKey)) return
-            if (currentRunningPathKey == pathKey) return
-            if (pendingQueue.any { it.pathKey == pathKey }) return
-            pendingQueue.addLast(location)
+            if (currentRunningPathKey == pathKey) {
+                currentRunningIsVisible = true
+                updateBusyLocked()
+                return
+            }
+            val bgIt = backgroundQueue.iterator()
+            while (bgIt.hasNext()) {
+                if (bgIt.next().pathKey == pathKey) bgIt.remove()
+            }
+            if (!pendingQueue.any { it.pathKey == pathKey }) {
+                pendingQueue.addLast(location)
+            }
+            if (currentRunningJob != null && !currentRunningIsVisible) {
+                currentRunningLocation?.let { runningLoc ->
+                    if (!backgroundQueue.any { it.pathKey == runningLoc.pathKey }) {
+                        backgroundQueue.addFirst(runningLoc)
+                    }
+                }
+                bgJobToPreempt = currentRunningJob
+            }
             ensureWorkerLocked()
             updateBusyLocked()
         }
+        bgJobToPreempt?.cancel()
     }
 
     fun cancelLocation(pathKey: String) {
@@ -179,7 +250,7 @@ class FolderCountLoader(
                     it.remove()
                 }
             }
-            if (currentRunningPathKey == pathKey) {
+            if (currentRunningPathKey == pathKey && currentRunningIsVisible) {
                 jobToCancel = currentRunningJob
             }
             updateBusyLocked()
@@ -190,7 +261,10 @@ class FolderCountLoader(
     fun cancelPending() {
         val jobsToCancel = synchronized(queueLock) {
             pendingQueue.clear()
+            backgroundQueue.clear()
             currentRunningPathKey = null
+            currentRunningLocation = null
+            currentRunningIsVisible = false
             val running = currentRunningJob
             currentRunningJob = null
             val worker = workerJob
@@ -204,14 +278,20 @@ class FolderCountLoader(
     fun invalidateRelated(pathKey: String) {
         if (pathKey == BrowseLocation.Root.pathKey) {
             cache.clear()
+            store?.clear()
             return
         }
+        val removedStoreKeys = mutableListOf<String>()
         val it = cache.entries.iterator()
         while (it.hasNext()) {
             val k = it.next().key
             if (k == pathKey || k.startsWith("$pathKey/") || pathKey.startsWith("$k/")) {
                 it.remove()
+                removedStoreKeys += STORE_KEY_PREFIX + k
             }
+        }
+        if (removedStoreKeys.isNotEmpty()) {
+            store?.removeAll(removedStoreKeys)
         }
     }
 
@@ -227,25 +307,55 @@ class FolderCountLoader(
                 delay(settleMs)
             }
             while (currentCoroutineContext().isActive) {
-                awaitPriorityIdle()
+                val hasVisible = synchronized(queueLock) {
+                    while (pendingQueue.isNotEmpty() && cache.containsKey(pendingQueue.first().pathKey)) {
+                        pendingQueue.removeFirst()
+                    }
+                    pendingQueue.isNotEmpty()
+                }
+                if (hasVisible) {
+                    awaitPriorityIdle()
+                } else {
+                    awaitBackgroundIdle()
+                }
                 val next = synchronized(queueLock) {
                     while (pendingQueue.isNotEmpty() && cache.containsKey(pendingQueue.first().pathKey)) {
                         pendingQueue.removeFirst()
                     }
-                    if (pendingQueue.isEmpty()) {
-                        workerJob = null
-                        currentRunningPathKey = null
-                        currentRunningJob = null
-                        updateBusyLocked()
-                        return
+                    while (backgroundQueue.isNotEmpty() && cache.containsKey(backgroundQueue.first().pathKey)) {
+                        backgroundQueue.removeFirst()
                     }
-                    val loc = pendingQueue.removeFirst()
-                    val itemJob = Job(coroutineContext[Job])
-                    currentRunningPathKey = loc.pathKey
-                    currentRunningJob = itemJob
-                    updateBusyLocked()
-                    loc to itemJob
-                }
+                    val (loc, isVisible) = when {
+                        pendingQueue.isNotEmpty() -> pendingQueue.removeFirst() to true
+                        backgroundQueue.isNotEmpty() -> {
+                            if (!isBackgroundPriorityIdle()) {
+                                null to false
+                            } else {
+                                backgroundQueue.removeFirst() to false
+                            }
+                        }
+                        else -> {
+                            workerJob = null
+                            currentRunningPathKey = null
+                            currentRunningLocation = null
+                            currentRunningIsVisible = false
+                            currentRunningJob = null
+                            updateBusyLocked()
+                            return
+                        }
+                    }
+                    if (loc == null) {
+                        null
+                    } else {
+                        val itemJob = Job(coroutineContext[Job])
+                        currentRunningPathKey = loc.pathKey
+                        currentRunningLocation = loc
+                        currentRunningIsVisible = isVisible
+                        currentRunningJob = itemJob
+                        updateBusyLocked()
+                        loc to itemJob
+                    }
+                } ?: continue
                 val (loc, itemJob) = next
                 try {
                     var cancelledItem = false
@@ -254,7 +364,7 @@ class FolderCountLoader(
                             countFolder(loc)
                         }
                     } catch (ce: CancellationException) {
-                        // Only swallow single-item recycle cancellation while the worker itself remains active.
+                        // Only swallow single-item recycle or preemption cancellation while the worker remains active.
                         if (itemJob.isCancelled && coroutineContext.isActive) {
                             cancelledItem = true
                             null
@@ -267,6 +377,7 @@ class FolderCountLoader(
                     if (!cancelledItem && coroutineContext.isActive) {
                         if (counted != null) {
                             cache[loc.pathKey] = CacheEntry.Ready(counted)
+                            store?.putString(STORE_KEY_PREFIX + loc.pathKey, encodeCount(counted))
                             notifyListeners(loc.pathKey, counted)
                         } else {
                             cache[loc.pathKey] = CacheEntry.Unavailable
@@ -277,6 +388,9 @@ class FolderCountLoader(
                         if (currentRunningJob === itemJob) {
                             currentRunningJob = null
                             currentRunningPathKey = null
+                            currentRunningLocation = null
+                            currentRunningIsVisible = false
+                            updateBusyLocked()
                         }
                     }
                 }
@@ -297,6 +411,23 @@ class FolderCountLoader(
             folderLoadActive.first { !it }
             awaitThumbsIdle(settleMs)
             if (!folderLoadActive.value && isThumbsIdle()) {
+                return
+            }
+        }
+    }
+
+    private suspend fun awaitBackgroundIdle() {
+        while (true) {
+            folderLoadActive.first { !it }
+            awaitThumbsIdle(settleMs)
+            if (synchronized(queueLock) { pendingQueue.isNotEmpty() }) {
+                if (!folderLoadActive.value && isThumbsIdle()) return
+                continue
+            }
+            awaitBackgroundPriorityIdle(settleMs)
+            if (!folderLoadActive.value && isThumbsIdle() &&
+                (isBackgroundPriorityIdle() || synchronized(queueLock) { pendingQueue.isNotEmpty() })
+            ) {
                 return
             }
         }
@@ -384,15 +515,24 @@ class FolderCountLoader(
                 }
             }
         }
-        return aggregateAndCacheDescendants(rootNode, isRoot = true)
+        val newlyCached = LinkedHashMap<String, String>()
+        val result = aggregateAndCacheDescendants(rootNode, isRoot = true, newlyCached = newlyCached)
+        if (newlyCached.isNotEmpty()) {
+            store?.putAll(newlyCached)
+        }
+        return result
     }
 
-    private fun aggregateAndCacheDescendants(node: ScanNode, isRoot: Boolean): FolderCount {
+    private fun aggregateAndCacheDescendants(
+        node: ScanNode,
+        isRoot: Boolean,
+        newlyCached: MutableMap<String, String>,
+    ): FolderCount {
         var totalFiles = node.directFiles
         var totalFolders = node.directFolders
         var truncated = node.truncated
         for (child in node.children) {
-            val childCount = aggregateAndCacheDescendants(child, isRoot = false)
+            val childCount = aggregateAndCacheDescendants(child, isRoot = false, newlyCached = newlyCached)
             totalFiles += childCount.fileCount
             totalFolders += childCount.folderCount
             if (childCount.truncated) {
@@ -401,7 +541,9 @@ class FolderCountLoader(
         }
         val result = FolderCount(totalFiles, totalFolders, truncated)
         if (!isRoot && !truncated) {
-            cache.putIfAbsent(node.location.pathKey, CacheEntry.Ready(result))
+            if (cache.putIfAbsent(node.location.pathKey, CacheEntry.Ready(result)) == null) {
+                newlyCached[STORE_KEY_PREFIX + node.location.pathKey] = encodeCount(result)
+            }
         }
         return result
     }
@@ -417,5 +559,22 @@ class FolderCountLoader(
         const val DEFAULT_MAX_DEPTH = 7
         const val DEFAULT_MAX_DURATION_MS = 5_000L
         const val DEFAULT_SETTLE_MS = 250L
+        private const val STORE_KEY_PREFIX = "fcount:"
+
+        private fun encodeCount(count: FolderCount): String =
+            "${count.fileCount},${count.folderCount},${if (count.truncated) 1 else 0}"
+
+        private fun decodeCount(raw: String): FolderCount? {
+            val parts = raw.split(',')
+            if (parts.size != 3) return null
+            val files = parts[0].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+            val folders = parts[1].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+            val truncated = when (parts[2]) {
+                "1" -> true
+                "0" -> false
+                else -> return null
+            }
+            return FolderCount(files, folders, truncated)
+        }
     }
 }
