@@ -10,6 +10,11 @@
         app:iconSpaceReserved="false"
         app:useSimpleSummaryProvider="true" />
 
+    <EditTextPreference
+        android:key="sync_device_name"
+        android:title="@string/pref_sync_device_name_title"
+        app:iconSpaceReserved="false" />
+
     <Preference
         app:fragment="is.xyz.mpv.browser.prefs.SavedSortPreference"
         app:iconSpaceReserved="false"

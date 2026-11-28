@@ -86,7 +86,8 @@ class BrowseItemAdapter(
     override fun onBindViewHolder(holder: ItemHolder, position: Int, payloads: MutableList<Any>) {
         if (payloads.contains(PAYLOAD_FOLDER_COUNT) ||
             payloads.contains(PAYLOAD_FAVORITE) ||
-            payloads.contains(PAYLOAD_VIDEO_DURATION)
+            payloads.contains(PAYLOAD_VIDEO_DURATION) ||
+            payloads.contains(PAYLOAD_META)
         ) {
             bindFolderMetaAndState(holder, getItem(position), triggerRequest = false)
             return
@@ -254,6 +255,11 @@ class BrowseItemAdapter(
     }
 
     private fun bindBadge(holder: ItemHolder, item: BrowseItem) {
+        if (item.kind == ItemKind.SYNC_SESSION) {
+            holder.badgeView.setText(R.string.browser_badge_live)
+            holder.badgeView.visibility = View.VISIBLE
+            return
+        }
         if (item.kind == ItemKind.STORAGE) {
             holder.badgeView.setText(R.string.browser_badge_local)
             holder.badgeView.visibility = View.VISIBLE
@@ -316,7 +322,7 @@ class BrowseItemAdapter(
         textSizePx: Float,
         showInlineStar: Boolean,
     ): CharSequence {
-        if (item.kind == ItemKind.SERVER || item.kind == ItemKind.STORAGE) {
+        if (item.kind == ItemKind.SYNC_SESSION || item.kind == ItemKind.SERVER || item.kind == ItemKind.STORAGE) {
             return item.subtitle.orEmpty()
         }
         val sb = SpannableStringBuilder()
@@ -420,6 +426,7 @@ class BrowseItemAdapter(
         private const val PAYLOAD_FOLDER_COUNT = "folder_count"
         private const val PAYLOAD_FAVORITE = "favorite"
         private const val PAYLOAD_VIDEO_DURATION = "video_duration"
+        private const val PAYLOAD_META = "meta"
         private const val USELESS_FOLDER_ALPHA = 0.42f
         private const val INLINE_ICON_SCALE = 0.95f
 
@@ -429,6 +436,9 @@ class BrowseItemAdapter(
 
             override fun areContentsTheSame(oldItem: BrowseItem, newItem: BrowseItem): Boolean =
                 oldItem == newItem
+
+            override fun getChangePayload(oldItem: BrowseItem, newItem: BrowseItem): Any? =
+                if (oldItem.copy(subtitle = newItem.subtitle) == newItem && oldItem.subtitle != newItem.subtitle) PAYLOAD_META else null
         }
     }
 }

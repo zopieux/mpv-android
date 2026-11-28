@@ -72,6 +72,7 @@ internal object BrowserUiConstants {
 @get:DrawableRes
 internal val ItemKind.placeholderIconRes: Int
     get() = when (this) {
+        ItemKind.SYNC_SESSION -> R.drawable.ic_sync_play_24
         ItemKind.SERVER -> R.drawable.ic_dns_24
         ItemKind.STORAGE -> R.drawable.ic_sd_card_white_24dp
         ItemKind.FOLDER -> R.drawable.ic_folder_white_48dp

@@ -3,16 +3,29 @@ package `is`.xyz.mpv.browser.prefs
 import android.os.Bundle
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
+import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import `is`.xyz.mpv.R
 import `is`.xyz.mpv.browser.BrowserServices
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.ui.labelRes
+import `is`.xyz.mpv.sync.SyncDeviceIdentity
 
 class BrowserPreference : PreferenceFragmentCompat() {
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         setPreferencesFromResource(R.xml.pref_browser, rootKey)
+        findPreference<EditTextPreference>(SyncDeviceIdentity.PREF_DEVICE_NAME)?.apply {
+            val defaultName = SyncDeviceIdentity.defaultDeviceName(requireContext())
+            summaryProvider = Preference.SummaryProvider<EditTextPreference> { pref ->
+                val custom = pref.text?.trim()
+                if (custom.isNullOrEmpty()) getString(R.string.pref_sync_device_name_default, defaultName) else custom
+            }
+            setOnBindEditTextListener { editText ->
+                editText.hint = defaultName
+                editText.setSingleLine()
+            }
+        }
     }
 }
 

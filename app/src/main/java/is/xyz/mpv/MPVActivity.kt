@@ -2,6 +2,11 @@ package `is`.xyz.mpv
 
 import `is`.xyz.mpv.databinding.PlayerBinding
 import `is`.xyz.mpv.MPVLib.MpvEvent
+import `is`.xyz.mpv.browser.BrowserServices
+import `is`.xyz.mpv.sync.MpvSyncPlayerBridge
+import `is`.xyz.mpv.sync.SyncMediaSource
+import `is`.xyz.mpv.sync.SyncPlayCoordinator
+import `is`.xyz.mpv.sync.SyncWireCodec
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.annotation.SuppressLint
@@ -302,9 +307,11 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             return
         }
 
+        BrowserServices.init(this)
         player.addObserver(this)
         player.initialize(filesDir.path, cacheDir.path)
         player.playFile(filepath)
+        attachSyncSession(intent, filepath)
 
         mediaSession = initMediaSession()
         updateMediaSession()
@@ -371,6 +378,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         // take the background service with us
         stopServiceRunnable.run()
 
+        BrowserServices.syncCoordinator.detachPlayer()
         player.removeObserver(this)
         player.destroy()
         super.onDestroy()
@@ -390,6 +398,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         if (!activityIsForeground && didResumeBackgroundPlayback) {
             if (this.newIntentReplace) {
                 MPVLib.command(arrayOf("loadfile", filepath, "replace"))
+                attachSyncSession(intent, filepath)
                 showToast(getString(R.string.notice_file_play))
             } else {
                 MPVLib.command(arrayOf("loadfile", filepath, "append"))
@@ -398,6 +407,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             moveTaskToBack(true)
         } else {
             MPVLib.command(arrayOf("loadfile", filepath))
+            attachSyncSession(intent, filepath)
         }
     }
 
@@ -461,10 +471,14 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         eventUiHandler.removeCallbacksAndMessages(null)
         if (isFinishing) {
             savePosition()
+            BrowserServices.syncCoordinator.detachPlayer()
             // tell mpv to shut down so that any other property changes or such are ignored,
             // preventing useless busywork
             MPVLib.command(arrayOf("stop"))
         } else if (!shouldBackground) {
+            if (BrowserServices.syncCoordinator.isFollowingSlave) {
+                BrowserServices.syncCoordinator.detachPlayer()
+            }
             player.paused = true
             // clear any old thumbnails
             BackgroundPlaybackService.thumbnail = null
@@ -675,8 +689,31 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     private var lockedUI = false
 
+    private fun attachSyncSession(srcIntent: Intent, filepath: String) {
+        val joinedSessionId = srcIntent.getStringExtra(SyncPlayCoordinator.EXTRA_JOINED_SESSION_ID)
+        val mediaSource = srcIntent.getStringExtra(SyncPlayCoordinator.EXTRA_MEDIA_SOURCE)
+            ?.let(SyncWireCodec::decodeMediaSource)
+            ?: SyncMediaSource.fromDirectPathIfShareable(filepath, srcIntent.getStringExtra("title"))
+        BrowserServices.syncCoordinator.attachPlayer(
+            context = this,
+            bridge = MpvSyncPlayerBridge,
+            intentMediaSource = mediaSource,
+            joinedSessionId = joinedSessionId,
+            onMasterStoppedUi = { masterName ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        BrowserServices.syncCoordinator.detachPlayer()
+                        showToast(getString(R.string.sync_master_stopped, masterName), cancel = true)
+                        MPVLib.command(arrayOf("stop"))
+                        finishWithResult(RESULT_OK, false)
+                    }
+                }
+            },
+        )
+    }
+
     private fun pauseForDialog(): StateRestoreCallback {
-        val useKeepOpen = when (noUIPauseMode) {
+        val useKeepOpen = BrowserServices.syncCoordinator.isFollowingSlave || when (noUIPauseMode) {
             "always" -> true
             "audio-only" -> isPlayingAudioOnly()
             else -> false // "never"
@@ -1314,7 +1351,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
     }
 
     private fun cycleSpeed() {
-        player.cycleSpeed()
+        player.cycleSpeed(BrowserServices.syncCoordinator.nominalSpeed ?: player.playbackSpeed ?: 1.0)
     }
 
     private fun pickSpeed() {
@@ -1488,7 +1525,11 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             create()
         }
 
-        picker.number = MPVLib.getPropertyDouble(property)
+        picker.number = if (property == "speed") {
+            BrowserServices.syncCoordinator.nominalSpeed ?: MPVLib.getPropertyDouble(property)
+        } else {
+            MPVLib.getPropertyDouble(property)
+        }
         dialog.show()
     }
 
@@ -1739,7 +1780,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
     }
 
     private fun updateSpeedButton() {
-        binding.cycleSpeedBtn.text = getString(R.string.ui_speed, psc.speed)
+        val displaySpeed = BrowserServices.syncCoordinator.nominalSpeed ?: psc.speed
+        binding.cycleSpeedBtn.text = getString(R.string.ui_speed, displaySpeed)
     }
 
     private fun updatePlaylistButtons() {

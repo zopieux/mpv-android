@@ -243,6 +243,11 @@
     <string name="browser_search_results_partial">%1$d matches (partial)</string>
     <string name="browser_more_options">More options</string>
     <string name="browser_badge_local">LOCAL</string>
+    <string name="browser_badge_live">LIVE</string>
+    <string name="browser_play_along_title">Play along %1$s</string>
+    <string name="browser_sync_paused">Paused</string>
+    <string name="sync_join_failed">Could not join %1$s: %2$s</string>
+    <string name="sync_master_stopped">%1$s stopped playback</string>
     <string name="browser_preview_play">Play</string>
     <string name="browser_preview_open">Open</string>
     <string name="browser_preview_close">Close</string>
@@ -263,6 +268,8 @@
     <string name="pref_header_browser">File browser</string>
     <string name="pref_header_browser_summary">Manage browser layout, saved sorting, and SMB credentials</string>
     <string name="pref_browser_ui_mode_title">Browser interface mode</string>
+    <string name="pref_sync_device_name_title">Sync Play device name</string>
+    <string name="pref_sync_device_name_default">Default (%1$s)</string>
     <string name="pref_browser_saved_sorts_title">Saved folder sorting</string>
     <string name="pref_browser_saved_sorts_summary">View or forget per-folder sort orders</string>
     <string name="pref_browser_smb_creds_title">Saved SMB credentials</string>

@@ -207,7 +207,7 @@ class FavoritesStore(
         private const val KEY_PREFIX = "fav:"
 
         fun isFavoritable(item: BrowseItem): Boolean =
-            item.kind != ItemKind.SERVER && item.kind != ItemKind.STORAGE
+            item.kind != ItemKind.SYNC_SESSION && item.kind != ItemKind.SERVER && item.kind != ItemKind.STORAGE
 
         fun deriveAncestors(location: BrowseLocation?): List<BrowseLocation> = when (location) {
             is BrowseLocation.SmbFolder -> buildList {

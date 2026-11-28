@@ -107,7 +107,22 @@ if [ -z "$devices" ]; then
     exit 1
 fi
 
+seen_serials=""
+unique_devices=""
 for dev in $devices; do
+    hw_serial="$(adb -s "$dev" shell getprop ro.serialno 2>/dev/null | tr -d '\r\n[:space:]' || true)"
+    serial_key="${hw_serial:-$dev}"
+    case " $seen_serials " in
+        *" $serial_key "*)
+            echo "--- Skipping duplicate adb endpoint $dev (serial $serial_key) ---"
+            continue
+            ;;
+    esac
+    seen_serials="$seen_serials $serial_key"
+    unique_devices="${unique_devices:+$unique_devices }$dev"
+done
+
+for dev in $unique_devices; do
     echo "--- Installing on $dev ---"
     adb -s "$dev" install -r "$signed_apk" || {
         adb -s "$dev" uninstall is.xyz.mpv

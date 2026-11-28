@@ -42,6 +42,10 @@ import `is`.xyz.mpv.databinding.DialogSmbAuthBinding
 import `is`.xyz.mpv.databinding.FragmentRemoteBrowserBinding
 import `is`.xyz.mpv.databinding.FragmentRemoteBrowserPhoneBinding
 import `is`.xyz.mpv.preferences.PreferenceActivity
+import `is`.xyz.mpv.sync.DiscoveredSyncSession
+import `is`.xyz.mpv.sync.SyncMediaSource
+import `is`.xyz.mpv.sync.SyncPlayCoordinator
+import `is`.xyz.mpv.sync.SyncWireCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -83,6 +87,10 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
     private var loadGeneration: Long = 0L
     private var loadState: FolderLoadState = FolderLoadState.Ready(0L, BrowseLocation.Root, emptyList())
     private var activeLoadJob: Job? = null
+    private var discoveredSyncSessions: List<DiscoveredSyncSession> = emptyList()
+    private var syncDiscoveryJob: Job? = null
+    private var joinSyncJob: Job? = null
+    private var lastDisplayWasLoading: Boolean = false
     private val savedFocusItemIdByPath = HashMap<String, String>()
     private var pendingFocusMode = PendingFocusMode.FIRST_OR_SAVED
     private var pendingScrollToTopOnSearch: Boolean = false
@@ -191,11 +199,24 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
             requireActivity().recreate()
             return
         }
+        syncDiscoveryJob?.cancel()
+        syncDiscoveryJob = viewLifecycleOwner.lifecycleScope.launch {
+            BrowserServices.syncDiscovery.observeSessions().collect { sessions ->
+                discoveredSyncSessions = sessions
+                if (isAdded && currentLocation() is BrowseLocation.Root) {
+                    refreshDisplayedSort()
+                }
+            }
+        }
         refreshDisplayedSort()
         itemAdapter.requestVisibleFolderCounts(views.contentRecycler)
     }
 
     override fun onPause() {
+        syncDiscoveryJob?.cancel()
+        syncDiscoveryJob = null
+        joinSyncJob?.cancel()
+        joinSyncJob = null
         BrowserServices.workCoordinator.cancelBackgroundWork()
         super.onPause()
     }
@@ -466,6 +487,12 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
     }
 
     private fun onBrowseItemClicked(item: BrowseItem) {
+        if (item.kind == ItemKind.SYNC_SESSION) {
+            val sid = item.id.removePrefix("sync:")
+            val session = discoveredSyncSessions.firstOrNull { it.sessionId == sid } ?: return
+            joinSyncSession(session)
+            return
+        }
         val child = item.childLocation
         if (child != null) {
             val searchAncestors = searchController.ancestorsFor(item.id)
@@ -488,23 +515,72 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
         item.playbackTarget?.let(::launchPlayer)
     }
 
+    private fun joinSyncSession(session: DiscoveredSyncSession) {
+        if (joinSyncJob?.isActive == true) return
+        joinSyncJob = viewLifecycleOwner.lifecycleScope.launch {
+            views.progressBar.isVisible = true
+            try {
+                val (source, startPosSec) = BrowserServices.syncCoordinator.prepareJoin(session)
+                val intent = when (source) {
+                    is SyncMediaSource.DirectUrl -> playerIntent(Uri.parse(source.url), source.title, source.subtitleUrls.map(Uri::parse))
+                    is SyncMediaSource.Smb -> intentForSmb(
+                        source.server, source.share, source.path, source.sizeBytes, source.title, source.subtitlePaths, source.credentials,
+                    )
+                }
+                val startMs = (startPosSec * 1000.0).toInt().coerceAtLeast(0)
+                if (startMs > 0) intent.putExtra("position", startMs)
+                intent.putExtra(SyncPlayCoordinator.EXTRA_JOINED_SESSION_ID, session.sessionId)
+                playerLauncher.launch(intent)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                BrowserServices.syncCoordinator.cancelPendingJoin(session.sessionId)
+                if (isAdded) {
+                    Toast.makeText(
+                        requireContext(),
+                        getString(R.string.sync_join_failed, session.deviceName, t.localizedMessage ?: t.javaClass.simpleName),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } finally {
+                if (isAdded) views.progressBar.isVisible = loadState is FolderLoadState.Loading
+            }
+        }
+    }
+
     private fun launchPlayer(target: PlaybackTarget) {
-        val intent = when (target) {
-            is PlaybackTarget.DirectUrl -> playerIntent(Uri.parse(target.url), target.title, emptyList())
+        val (intent, syncSource) = when (target) {
+            is PlaybackTarget.DirectUrl -> playerIntent(Uri.parse(target.url), target.title, emptyList()) to
+                SyncMediaSource.DirectUrl(target.url, target.title)
             is PlaybackTarget.LocalFile -> Intent(requireContext(), MPVActivity::class.java).apply {
                 putExtra("filepath", target.path)
                 putExtra("title", target.title)
                 val subUris = target.subtitlePaths.map { Uri.fromFile(File(it)) }
                 if (subUris.isNotEmpty()) putExtra("subs", subUris.toTypedArray())
-            }
+            } to null
             is PlaybackTarget.SmbFile -> {
                 val creds = BrowserServices.smbCredentialStore.get(target.server) ?: SmbCredentials.GUEST
-                val streamUrl = BrowserServices.smbHttpProxy.register(target, creds)
-                val subUris = target.subtitlePaths.map { Uri.parse(BrowserServices.smbHttpProxy.registerPath(target.server, target.share, it, 0L, creds)) }
-                playerIntent(Uri.parse(streamUrl), target.title, subUris)
+                intentForSmb(target.server, target.share, target.path, target.sizeBytes, target.title, target.subtitlePaths, creds) to
+                    SyncMediaSource.Smb(target.server, target.share, target.path, target.sizeBytes, target.title, target.subtitlePaths, creds)
             }
         }
+        syncSource?.let { intent.putExtra(SyncPlayCoordinator.EXTRA_MEDIA_SOURCE, SyncWireCodec.encodeMediaSource(it)) }
         playerLauncher.launch(intent)
+    }
+
+    private fun intentForSmb(
+        server: RemoteServer,
+        share: String,
+        path: String,
+        sizeBytes: Long,
+        title: String,
+        subtitlePaths: List<String>,
+        creds: SmbCredentials,
+    ): Intent {
+        val target = PlaybackTarget.SmbFile(server, share, path, title, sizeBytes, subtitlePaths)
+        val streamUrl = BrowserServices.smbHttpProxy.register(target, creds)
+        val subUris = subtitlePaths.map { Uri.parse(BrowserServices.smbHttpProxy.registerPath(server, share, it, 0L, creds)) }
+        return playerIntent(Uri.parse(streamUrl), title, subUris)
     }
 
     private fun playerIntent(uri: Uri, title: String, subtitleUris: List<Uri>): Intent =
@@ -523,13 +599,16 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
         views.sortIndicatorView.text = if (resolved.inherited) getString(R.string.browser_sort_inherited, sortLabel) else sortLabel
 
         val isRoot = currentLocation() is BrowseLocation.Root
+        val syncItems = if (isRoot) discoveredSyncSessions.map(::syncSessionToBrowseItem) else emptyList()
         val favoritesAtRoot = if (isRoot) BrowserServices.favoritesStore.listItems() else emptyList()
-        val displayList = searchController.buildDisplayItems(favoritesAtRoot, BrowseSorter.sort(loadState.items, resolved.spec))
-
-        displayedItems = displayList
-        chrome.syncSearchUi(searchController.state, searchController.statusText(requireContext(), displayList.size))
+        val displayList = searchController.buildDisplayItems(syncItems + favoritesAtRoot, BrowseSorter.sort(loadState.items, resolved.spec))
 
         val isLoading = loadState is FolderLoadState.Loading || searchController.isScanning
+        val structureChanged = displayedItems.map { it.id } != displayList.map { it.id } || lastDisplayWasLoading != isLoading
+        displayedItems = displayList
+        lastDisplayWasLoading = isLoading
+        chrome.syncSearchUi(searchController.state, searchController.statusText(requireContext(), displayList.size))
+
         val showEmpty = displayList.isEmpty() && !isLoading && loadState !is FolderLoadState.AwaitingAccess
         views.emptyState.isVisible = showEmpty
         if (showEmpty) {
@@ -541,8 +620,10 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
             views.emptyRetryBtn.isVisible = !searchController.isActive
         }
 
-        chrome.rebuildFastJump(displayList, currentSortSpec, searchController.isActive)
-        BrowserServices.workCoordinator.onDisplayListReady(displayList, isLoading)
+        if (structureChanged) {
+            chrome.rebuildFastJump(displayList, currentSortSpec, searchController.isActive)
+            BrowserServices.workCoordinator.onDisplayListReady(displayList, isLoading)
+        }
 
         val locKey = currentLocation().pathKey
         itemAdapter.submitList(displayList) {
@@ -576,7 +657,13 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
     private fun showOpenUrlDialog() {
         val helper = Utils.OpenUrlDialog(requireContext())
         helper.builder.setPositiveButton(R.string.dialog_ok) { _, _ ->
-            playerLauncher.launch(Intent(requireContext(), MPVActivity::class.java).apply { putExtra("filepath", helper.text) })
+            val intent = Intent(requireContext(), MPVActivity::class.java).apply {
+                putExtra("filepath", helper.text)
+                SyncMediaSource.fromDirectPathIfShareable(helper.text, null)?.let {
+                    putExtra(SyncPlayCoordinator.EXTRA_MEDIA_SOURCE, SyncWireCodec.encodeMediaSource(it))
+                }
+            }
+            playerLauncher.launch(intent)
         }
         helper.builder.setNegativeButton(R.string.dialog_cancel) { dialog, _ -> dialog.cancel() }
         helper.create().show()
@@ -595,6 +682,20 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
             itemAdapter.notifyFavoriteUpdated(FavoritesStore.keyOf(item))
         }
         return nowFavorited
+    }
+
+    private fun syncSessionToBrowseItem(s: DiscoveredSyncSession): BrowseItem {
+        val timeStr = when {
+            s.paused -> getString(R.string.browser_sync_paused)
+            s.durationSec > 0.0 -> "${Utils.prettyTime(s.posSec.toInt())} / ${Utils.prettyTime(s.durationSec.toInt())}"
+            else -> Utils.prettyTime(s.posSec.toInt())
+        }
+        return BrowseItem(
+            id = "sync:${s.sessionId}",
+            name = getString(R.string.browser_play_along_title, s.deviceName),
+            kind = ItemKind.SYNC_SESSION,
+            subtitle = "${s.title} · $timeStr",
+        )
     }
 
     private fun serverToBrowseItem(server: RemoteServer): BrowseItem {

@@ -104,6 +104,7 @@ private fun buildSmbPathKey(serverId: String, share: String, relativePath: Strin
 }
 
 enum class ItemKind {
+    SYNC_SESSION,
     SERVER,
     STORAGE,
     FOLDER,

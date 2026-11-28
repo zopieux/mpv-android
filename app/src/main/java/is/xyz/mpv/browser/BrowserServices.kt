@@ -30,6 +30,9 @@ import `is`.xyz.mpv.browser.ui.ThumbnailLoader
 import `is`.xyz.mpv.browser.ui.ThumbnailPrefetcher
 import `is`.xyz.mpv.browser.ui.VideoPreviewLoader
 import `is`.xyz.mpv.browser.upnp.UpnpClient
+import `is`.xyz.mpv.sync.SyncDeviceIdentity
+import `is`.xyz.mpv.sync.SyncDiscoveryService
+import `is`.xyz.mpv.sync.SyncPlayCoordinator
 import java.io.File
 
 object BrowserServices {
@@ -69,6 +72,10 @@ object BrowserServices {
     lateinit var directorySearchEngine: DirectorySearchEngine
         private set
     lateinit var workCoordinator: BrowserWorkCoordinator
+        private set
+    lateinit var syncDiscovery: SyncDiscoveryService
+        private set
+    lateinit var syncCoordinator: SyncPlayCoordinator
         private set
 
     fun init(context: Context) {
@@ -170,6 +177,11 @@ object BrowserServices {
                 videoPreviewLoader = videoPreviewLoader,
             )
             directorySearchEngine = DirectorySearchEngine(itemsSource = directorySource)
+            syncDiscovery = SyncDiscoveryService(
+                selfDeviceId = { SyncDeviceIdentity.deviceId(appCtx) },
+                multicastLock = MulticastLockHelper(appCtx),
+            )
+            syncCoordinator = SyncPlayCoordinator(discovery = syncDiscovery)
             initialized = true
         }
     }

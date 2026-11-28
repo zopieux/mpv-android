@@ -348,10 +348,9 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
     fun cycleSub() = MPVLib.command(arrayOf("cycle", "sub"))
     fun cycleHwdec() = MPVLib.command(arrayOf("cycle-values", "hwdec", HWDECS, "no"))
 
-    fun cycleSpeed() {
+    fun cycleSpeed(baseSpeed: Double = playbackSpeed ?: 1.0) {
         val speeds = arrayOf(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
-        val currentSpeed = playbackSpeed ?: 1.0
-        val index = speeds.indexOfFirst { it > currentSpeed }
+        val index = speeds.indexOfFirst { it > baseSpeed + 1e-4 }
         playbackSpeed = speeds[if (index == -1) 0 else index]
     }
 
