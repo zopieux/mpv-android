@@ -80,18 +80,17 @@ class VideoDurationCache(
     companion object {
         private const val KEY_PREFIX = "vdur:"
         private const val DURATION_UNAVAILABLE = -1
+        private const val HALF_MINUTE_ROUNDING_SECONDS = 30
+        private const val SECONDS_PER_MINUTE = 60
+        private const val MINUTES_PER_HOUR = 60
 
-        fun keyOf(target: PlaybackTarget): String = when (target) {
-            is PlaybackTarget.DirectUrl -> "http:${target.url}"
-            is PlaybackTarget.LocalFile -> "local:${target.path}:${target.sizeBytes}"
-            is PlaybackTarget.SmbFile -> "smb:${target.server.id}:${target.share}:${target.path}:${target.sizeBytes}"
-        }
+        fun keyOf(target: PlaybackTarget): String = target.mediaCacheKey
 
         fun formatDuration(seconds: Int): String {
             if (seconds <= 0) return ""
-            val totalMinutes = ((seconds + 30) / 60).coerceAtLeast(1)
-            val hours = totalMinutes / 60
-            val minutes = totalMinutes % 60
+            val totalMinutes = ((seconds + HALF_MINUTE_ROUNDING_SECONDS) / SECONDS_PER_MINUTE).coerceAtLeast(1)
+            val hours = totalMinutes / MINUTES_PER_HOUR
+            val minutes = totalMinutes % MINUTES_PER_HOUR
             return String.format("%02d:%02d", hours, minutes)
         }
     }

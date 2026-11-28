@@ -56,10 +56,30 @@ class BrowseItemAdapter(
         val inflater = LayoutInflater.from(parent.context)
         return if (viewType == VIEW_TYPE_GRID) {
             val b = ItemBrowseGridBinding.inflate(inflater, parent, false)
-            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, b.favoriteStarView, 320, 180)
+            ItemHolder(
+                b.root,
+                b.thumbView,
+                b.placeholderIcon,
+                b.badgeView,
+                b.titleView,
+                b.metaView,
+                b.favoriteStarView,
+                BrowserUiConstants.GRID_THUMB_WIDTH,
+                BrowserUiConstants.GRID_THUMB_HEIGHT,
+            )
         } else {
             val b = ItemBrowseListBinding.inflate(inflater, parent, false)
-            ItemHolder(b.root, b.thumbView, b.placeholderIcon, b.badgeView, b.titleView, b.metaView, null, 144, 96)
+            ItemHolder(
+                b.root,
+                b.thumbView,
+                b.placeholderIcon,
+                b.badgeView,
+                b.titleView,
+                b.metaView,
+                null,
+                BrowserUiConstants.LIST_THUMB_WIDTH,
+                BrowserUiConstants.LIST_THUMB_HEIGHT,
+            )
         }
     }
 
@@ -79,16 +99,7 @@ class BrowseItemAdapter(
         stopPreviewCycling(holder, restoreResting = false)
         holder.boundItem = item
         holder.titleView.text = item.name
-
-        holder.placeholderIcon.setImageResource(
-            when (item.kind) {
-                ItemKind.SERVER -> R.drawable.ic_dns_24
-                ItemKind.STORAGE -> R.drawable.ic_sd_card_white_24dp
-                ItemKind.FOLDER -> R.drawable.ic_folder_white_48dp
-                ItemKind.AUDIO -> R.drawable.ic_music_note_24
-                ItemKind.VIDEO, ItemKind.PLAYLIST -> R.drawable.ic_movie_24
-            },
-        )
+        holder.placeholderIcon.setImageResource(item.kind.placeholderIconRes)
 
         // Register in-view thumbnails before queueing background folder counts so priority gating sees them.
         thumbnailLoader.load(
@@ -163,7 +174,7 @@ class BrowseItemAdapter(
                 if (!holder.root.isAttachedToWindow || !holder.root.hasFocus() || holder.boundItem?.id != item.id) {
                     return
                 }
-                val candidates = availablePreviewRefs(item)
+                val candidates = thumbnailLoader.availablePreviewRefs(item)
                 if (candidates.size > 1) {
                     holder.cycleIndex = (holder.cycleIndex + 1) % candidates.size
                     holder.didCycle = true
@@ -175,11 +186,11 @@ class BrowseItemAdapter(
                         targetHeight = holder.thumbHeight,
                     )
                 }
-                holder.root.postDelayed(this, PREVIEW_CYCLE_INTERVAL_MS)
+                holder.root.postDelayed(this, BrowserUiConstants.PREVIEW_CYCLE_INTERVAL_MS)
             }
         }
         holder.cycleRunnable = runnable
-        holder.root.postDelayed(runnable, PREVIEW_CYCLE_START_DELAY_MS)
+        holder.root.postDelayed(runnable, BrowserUiConstants.PREVIEW_CYCLE_START_DELAY_MS)
     }
 
     private fun stopPreviewCycling(holder: ItemHolder, restoreResting: Boolean) {
@@ -199,24 +210,6 @@ class BrowseItemAdapter(
                 fallbackVideoRef = item.fallbackVideoThumbnail(),
             )
         }
-    }
-
-    private fun availablePreviewRefs(item: BrowseItem): List<`is`.xyz.mpv.browser.model.ThumbnailRef> {
-        val result = ArrayList<`is`.xyz.mpv.browser.model.ThumbnailRef>(6)
-        val seenKeys = HashSet<String>(6)
-        item.thumbnail?.let { primary ->
-            if (thumbnailLoader.isCachedOnDisk(primary)) {
-                val key = thumbnailLoader.cacheKey(primary)
-                if (seenKeys.add(key)) result += primary
-            }
-        }
-        for (frame in item.previewVideoThumbnails()) {
-            if (thumbnailLoader.isCachedOnDisk(frame)) {
-                val key = thumbnailLoader.cacheKey(frame)
-                if (seenKeys.add(key)) result += frame
-            }
-        }
-        return result
     }
 
     fun notifyFolderCountUpdated(pathKey: String) {
@@ -251,22 +244,13 @@ class BrowseItemAdapter(
         val list = currentList
         for (pos in first..minOf(last, list.lastIndex)) {
             val item = list[pos]
-            val loc = countableLocationOf(item) ?: continue
+            val loc = item.countableFolderLocation() ?: continue
             if (folderCountLoader.getCached(loc.pathKey) == null &&
                 !folderCountLoader.isKnownUnavailable(loc.pathKey)
             ) {
                 folderCountLoader.request(loc)
             }
         }
-    }
-
-    private fun countableLocationOf(item: BrowseItem): BrowseLocation? {
-        if (item.kind != ItemKind.FOLDER) return null
-        val loc = item.childLocation
-        return if (loc is BrowseLocation.SmbFolder ||
-            loc is BrowseLocation.UpnpFolder ||
-            loc is BrowseLocation.LocalFolder
-        ) loc else null
     }
 
     private fun bindBadge(holder: ItemHolder, item: BrowseItem) {
@@ -291,7 +275,7 @@ class BrowseItemAdapter(
     }
 
     private fun bindFolderMetaAndState(holder: ItemHolder, item: BrowseItem, triggerRequest: Boolean) {
-        val countableLoc = countableLocationOf(item)
+        val countableLoc = item.countableFolderLocation()
         val newFolderKey = countableLoc?.pathKey
         val prevKey = holder.boundFolderPathKey
         if (prevKey != null && prevKey != newFolderKey) {
@@ -403,7 +387,7 @@ class BrowseItemAdapter(
         withLeadingThinSpace: Boolean = true,
     ) {
         val drawable = ContextCompat.getDrawable(ctx, drawableRes)?.mutate() ?: return
-        val size = (textSizePx * 0.95f).roundToInt().coerceAtLeast(1)
+        val size = (textSizePx * INLINE_ICON_SCALE).roundToInt().coerceAtLeast(1)
         drawable.setBounds(0, 0, size, size)
         if (withLeadingThinSpace) {
             sb.append('\u2009')
@@ -436,9 +420,8 @@ class BrowseItemAdapter(
         private const val PAYLOAD_FOLDER_COUNT = "folder_count"
         private const val PAYLOAD_FAVORITE = "favorite"
         private const val PAYLOAD_VIDEO_DURATION = "video_duration"
-        private const val PREVIEW_CYCLE_START_DELAY_MS = 600L
-        private const val PREVIEW_CYCLE_INTERVAL_MS = 1_500L
         private const val USELESS_FOLDER_ALPHA = 0.42f
+        private const val INLINE_ICON_SCALE = 0.95f
 
         private val DIFF = object : DiffUtil.ItemCallback<BrowseItem>() {
             override fun areItemsTheSame(oldItem: BrowseItem, newItem: BrowseItem): Boolean =

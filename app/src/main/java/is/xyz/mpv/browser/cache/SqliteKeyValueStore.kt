@@ -21,16 +21,7 @@ class BrowserMetadataDatabase(context: Context) :
     }
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_NAME (
-                ns TEXT NOT NULL,
-                k TEXT NOT NULL,
-                v TEXT NOT NULL,
-                PRIMARY KEY (ns, k)
-            )
-            """.trimIndent(),
-        )
+        db.execSQL("CREATE TABLE IF NOT EXISTS $TABLE_NAME (ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (ns, k))")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
@@ -97,33 +88,14 @@ class SqliteKeyValueStore(
     }
 
     override fun clear() {
-        dbHelper.writableDatabase.execSQL(
-            "DELETE FROM ${BrowserMetadataDatabase.TABLE_NAME} WHERE ns = ?",
-            arrayOf(namespace),
-        )
+        dbHelper.writableDatabase.execSQL("DELETE FROM ${BrowserMetadataDatabase.TABLE_NAME} WHERE ns = ?", arrayOf(namespace))
     }
 
-    override fun allKeys(): Set<String> {
-        val db = dbHelper.readableDatabase
-        val out = LinkedHashSet<String>()
-        db.rawQuery(
-            "SELECT k FROM ${BrowserMetadataDatabase.TABLE_NAME} WHERE ns = ?",
-            arrayOf(namespace),
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                out.add(cursor.getString(0))
-            }
-        }
-        return out
-    }
+    override fun allKeys(): Set<String> = getAll().keys
 
     override fun getAll(): Map<String, String> {
-        val db = dbHelper.readableDatabase
         val out = LinkedHashMap<String, String>()
-        db.rawQuery(
-            "SELECT k, v FROM ${BrowserMetadataDatabase.TABLE_NAME} WHERE ns = ?",
-            arrayOf(namespace),
-        ).use { cursor ->
+        dbHelper.readableDatabase.rawQuery("SELECT k, v FROM ${BrowserMetadataDatabase.TABLE_NAME} WHERE ns = ?", arrayOf(namespace)).use { cursor ->
             while (cursor.moveToNext()) {
                 out[cursor.getString(0)] = cursor.getString(1)
             }

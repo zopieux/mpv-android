@@ -12,91 +12,39 @@ class FavoritesStore(
     private val store: KeyValueStore,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
-    private data class StoredFavorite(
-        val key: String,
-        val item: BrowseItem,
-        val addedAtMs: Long,
-        val ancestorTrail: List<BrowseLocation> = emptyList(),
-    )
+    private data class StoredFavorite(val key: String, val item: BrowseItem, val addedAtMs: Long, val ancestorTrail: List<BrowseLocation> = emptyList())
 
     private val lock = Any()
     private val entries = LinkedHashMap<String, StoredFavorite>()
 
     init {
-        loadFromStore()
+        val loaded = store.allKeys().filter { it.startsWith(KEY_PREFIX) }.mapNotNull { fullKey ->
+            store.getString(fullKey)?.let { decode(fullKey.removePrefix(KEY_PREFIX), it) }
+        }.sortedBy { it.addedAtMs }
+        loaded.forEach { entries[it.key] = it }
     }
 
-    fun isFavorite(item: BrowseItem): Boolean = isFavoriteKey(keyOf(item))
+    fun isFavorite(item: BrowseItem): Boolean = synchronized(lock) { entries.containsKey(keyOf(item)) }
 
-    fun isFavoriteKey(key: String): Boolean = synchronized(lock) {
-        entries.containsKey(key)
-    }
-
-    fun favoriteKeys(): Set<String> = synchronized(lock) {
-        entries.keys.toSet()
-    }
-
-    fun listItems(): List<BrowseItem> = synchronized(lock) {
-        entries.values.sortedBy { it.addedAtMs }.map { it.item }
-    }
+    fun listItems(): List<BrowseItem> = synchronized(lock) { entries.values.sortedBy { it.addedAtMs }.map { it.item } }
 
     fun ancestorTrailFor(item: BrowseItem): List<BrowseLocation> {
-        val key = keyOf(item)
-        val stored = synchronized(lock) { entries[key]?.ancestorTrail.orEmpty() }
-        if (stored.isNotEmpty()) return stored
-        return deriveAncestors(item.childLocation)
+        val stored = synchronized(lock) { entries[keyOf(item)]?.ancestorTrail.orEmpty() }
+        return stored.ifEmpty { deriveAncestors(item.childLocation) }
     }
 
     fun toggle(item: BrowseItem, ancestorTrail: List<BrowseLocation> = emptyList()): Boolean {
         if (!isFavoritable(item)) return false
         val key = keyOf(item)
         return synchronized(lock) {
-            if (entries.containsKey(key)) {
-                entries.remove(key)
+            if (entries.remove(key) != null) {
                 store.remove(KEY_PREFIX + key)
                 false
             } else {
-                val now = clockMs()
-                val effectiveTrail = ancestorTrail.ifEmpty { deriveAncestors(item.childLocation) }
-                val stored = StoredFavorite(key, item, now, effectiveTrail)
+                val stored = StoredFavorite(key, item, clockMs(), ancestorTrail.ifEmpty { deriveAncestors(item.childLocation) })
                 entries[key] = stored
                 store.putString(KEY_PREFIX + key, encode(stored))
                 true
-            }
-        }
-    }
-
-    fun add(item: BrowseItem, ancestorTrail: List<BrowseLocation> = emptyList()) {
-        if (!isFavoritable(item)) return
-        val key = keyOf(item)
-        synchronized(lock) {
-            if (entries.containsKey(key)) return
-            val effectiveTrail = ancestorTrail.ifEmpty { deriveAncestors(item.childLocation) }
-            val stored = StoredFavorite(key, item, clockMs(), effectiveTrail)
-            entries[key] = stored
-            store.putString(KEY_PREFIX + key, encode(stored))
-        }
-    }
-
-    fun remove(key: String) {
-        synchronized(lock) {
-            entries.remove(key)
-            store.remove(KEY_PREFIX + key)
-        }
-    }
-
-    private fun loadFromStore() {
-        val loaded = store.allKeys()
-            .filter { it.startsWith(KEY_PREFIX) }
-            .mapNotNull { fullKey ->
-                val raw = store.getString(fullKey) ?: return@mapNotNull null
-                decode(fullKey.removePrefix(KEY_PREFIX), raw)
-            }
-            .sortedBy { it.addedAtMs }
-        synchronized(lock) {
-            entries.clear()
-            for (fav in loaded) {
-                entries[fav.key] = fav
             }
         }
     }
@@ -111,104 +59,85 @@ class FavoritesStore(
         m["sizeBytes"] = item.sizeBytes.toString()
         m["lastModifiedMs"] = item.lastModifiedMs.toString()
         item.subtitle?.let { m["subtitle"] = it }
-
-        when (val t = item.thumbnail) {
-            is ThumbnailRef.HttpUrl -> {
-                m["thumbType"] = "http"
-                m["thumbUrl"] = t.url
-            }
-            is ThumbnailRef.SmbFile -> {
-                m["thumbType"] = "smbfile"
-                putServer(m, "thumbSrv_", t.server)
-                m["thumbShare"] = t.share
-                m["thumbPath"] = t.path
-            }
-            is ThumbnailRef.SmbFolderArt -> {
-                m["thumbType"] = "smbdir"
-                putServer(m, "thumbSrv_", t.server)
-                m["thumbShare"] = t.share
-                m["thumbDir"] = t.dirPath
-            }
-            is ThumbnailRef.LocalFile -> {
-                m["thumbType"] = "localfile"
-                m["thumbPath"] = t.path
-            }
-            is ThumbnailRef.LocalFolderArt -> {
-                m["thumbType"] = "localdir"
-                m["thumbDir"] = t.dirPath
-            }
-            is ThumbnailRef.VideoFrame, null -> Unit
-        }
-
-        when (val p = item.playbackTarget) {
-            is PlaybackTarget.DirectUrl -> {
-                m["playType"] = "url"
-                m["playUrl"] = p.url
-                m["playTitle"] = p.title
-            }
-            is PlaybackTarget.LocalFile -> {
-                m["playType"] = "local"
-                m["playPath"] = p.path
-                m["playTitle"] = p.title
-                m["playSize"] = p.sizeBytes.toString()
-                if (p.subtitlePaths.isNotEmpty()) {
-                    m["playSubs"] = p.subtitlePaths.joinToString("\n")
-                }
-            }
-            is PlaybackTarget.SmbFile -> {
-                m["playType"] = "smb"
-                putServer(m, "playSrv_", p.server)
-                m["playShare"] = p.share
-                m["playPath"] = p.path
-                m["playTitle"] = p.title
-                m["playSize"] = p.sizeBytes.toString()
-                if (p.subtitlePaths.isNotEmpty()) {
-                    m["playSubs"] = p.subtitlePaths.joinToString("\n")
-                }
-            }
-            null -> Unit
-        }
-
+        putThumb(m, item.thumbnail)
+        putPlayback(m, item.playbackTarget)
         putLocation(m, "loc", item.childLocation)
-
         if (fav.ancestorTrail.isNotEmpty()) {
             m["ancCount"] = fav.ancestorTrail.size.toString()
-            fav.ancestorTrail.forEachIndexed { idx, anc ->
-                putLocation(m, "anc${idx}_", anc)
-            }
+            fav.ancestorTrail.forEachIndexed { idx, anc -> putLocation(m, "anc${idx}_", anc) }
         }
-
         return KvMapCodec.encode(m)
+    }
+
+    private fun putThumb(m: MutableMap<String, String>, thumb: ThumbnailRef?) {
+        when (thumb) {
+            is ThumbnailRef.HttpUrl -> { m["thumbType"] = "http"; m["thumbUrl"] = thumb.url }
+            is ThumbnailRef.SmbFile -> putSmbRef(m, "thumb", "smbfile", thumb.server, thumb.share, "thumbPath", thumb.path)
+            is ThumbnailRef.SmbFolderArt -> putSmbRef(m, "thumb", "smbdir", thumb.server, thumb.share, "thumbDir", thumb.dirPath)
+            is ThumbnailRef.LocalFile -> { m["thumbType"] = "localfile"; m["thumbPath"] = thumb.path }
+            is ThumbnailRef.LocalFolderArt -> { m["thumbType"] = "localdir"; m["thumbDir"] = thumb.dirPath }
+            is ThumbnailRef.VideoFrame, null -> Unit
+        }
+    }
+
+    private fun putPlayback(m: MutableMap<String, String>, playback: PlaybackTarget?) {
+        when (playback) {
+            is PlaybackTarget.DirectUrl -> { m["playType"] = "url"; m["playUrl"] = playback.url; m["playTitle"] = playback.title }
+            is PlaybackTarget.LocalFile -> { m["playType"] = "local"; m["playPath"] = playback.path; putPlaybackFileMeta(m, playback.title, playback.sizeBytes, playback.subtitlePaths) }
+            is PlaybackTarget.SmbFile -> { putSmbRef(m, "play", "smb", playback.server, playback.share, "playPath", playback.path); putPlaybackFileMeta(m, playback.title, playback.sizeBytes, playback.subtitlePaths) }
+            null -> Unit
+        }
+    }
+
+    private fun putSmbRef(m: MutableMap<String, String>, kindPrefix: String, typeTag: String, server: RemoteServer, share: String, pathKey: String, pathValue: String) {
+        m["${kindPrefix}Type"] = typeTag
+        putServer(m, "${kindPrefix}Srv_", server)
+        m["${kindPrefix}Share"] = share
+        m[pathKey] = pathValue
+    }
+
+    private fun putPlaybackFileMeta(m: MutableMap<String, String>, title: String, sizeBytes: Long, subtitlePaths: List<String>) {
+        m["playTitle"] = title
+        m["playSize"] = sizeBytes.toString()
+        if (subtitlePaths.isNotEmpty()) m["playSubs"] = subtitlePaths.joinToString("\n")
     }
 
     private fun putLocation(m: MutableMap<String, String>, prefix: String, loc: BrowseLocation?) {
         when (loc) {
-            is BrowseLocation.LocalFolder -> {
-                m["${prefix}Type"] = "local"
-                m["${prefix}Path"] = loc.absolutePath
-                m["${prefix}Title"] = loc.title
-                m["${prefix}Root"] = loc.rootPath
-            }
-            is BrowseLocation.SmbServer -> {
-                m["${prefix}Type"] = "smbsrv"
-                putServer(m, "${prefix}Srv_", loc.server)
-            }
-            is BrowseLocation.SmbFolder -> {
-                m["${prefix}Type"] = "smb"
-                putServer(m, "${prefix}Srv_", loc.server)
-                m["${prefix}Share"] = loc.share
-                m["${prefix}Rel"] = loc.relativePath
-                m["${prefix}Title"] = loc.title
-            }
-            is BrowseLocation.UpnpFolder -> {
-                m["${prefix}Type"] = "upnp"
-                putServer(m, "${prefix}Srv_", loc.server)
-                m["${prefix}ObjId"] = loc.objectId
-                m["${prefix}Title"] = loc.title
-                m["${prefix}Key"] = loc.pathKey
-            }
+            is BrowseLocation.LocalFolder -> { m["${prefix}Type"] = "local"; m["${prefix}Path"] = loc.absolutePath; m["${prefix}Title"] = loc.title; m["${prefix}Root"] = loc.rootPath }
+            is BrowseLocation.SmbServer -> { m["${prefix}Type"] = "smbsrv"; putServer(m, "${prefix}Srv_", loc.server) }
+            is BrowseLocation.SmbFolder -> { m["${prefix}Type"] = "smb"; putServer(m, "${prefix}Srv_", loc.server); m["${prefix}Share"] = loc.share; m["${prefix}Rel"] = loc.relativePath; m["${prefix}Title"] = loc.title }
+            is BrowseLocation.UpnpFolder -> { m["${prefix}Type"] = "upnp"; putServer(m, "${prefix}Srv_", loc.server); m["${prefix}ObjId"] = loc.objectId; m["${prefix}Title"] = loc.title; m["${prefix}Key"] = loc.pathKey }
             BrowseLocation.Root, null -> Unit
         }
+    }
+
+    private fun readThumb(m: Map<String, String>): ThumbnailRef? = when (m["thumbType"]) {
+        "http" -> m["thumbUrl"]?.let(ThumbnailRef::HttpUrl)
+        "smbfile" -> readSmbTriple(m, "thumb", "thumbPath")?.let { (s, sh, p) -> ThumbnailRef.SmbFile(s, sh, p) }
+        "smbdir" -> readSmbTriple(m, "thumb", "thumbDir")?.let { (s, sh, d) -> ThumbnailRef.SmbFolderArt(s, sh, d) }
+        "localfile" -> m["thumbPath"]?.let(ThumbnailRef::LocalFile)
+        "localdir" -> m["thumbDir"]?.let(ThumbnailRef::LocalFolderArt)
+        else -> null
+    }
+
+    private fun readPlayback(m: Map<String, String>, fallbackName: String, fallbackSize: Long): PlaybackTarget? {
+        val title = m["playTitle"] ?: fallbackName
+        val size = m["playSize"]?.toLongOrNull() ?: fallbackSize
+        val subs = m["playSubs"]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
+        return when (m["playType"]) {
+            "url" -> m["playUrl"]?.let { PlaybackTarget.DirectUrl(it, title) }
+            "local" -> m["playPath"]?.let { PlaybackTarget.LocalFile(it, title, size, subs) }
+            "smb" -> readSmbTriple(m, "play", "playPath")?.let { (s, sh, p) -> PlaybackTarget.SmbFile(s, sh, p, title, size, subs) }
+            else -> null
+        }
+    }
+
+    private fun readSmbTriple(m: Map<String, String>, kindPrefix: String, pathKey: String): Triple<RemoteServer, String, String>? {
+        val srv = readServer(m, "${kindPrefix}Srv_") ?: return null
+        val share = m["${kindPrefix}Share"] ?: return null
+        val path = m[pathKey] ?: return null
+        return Triple(srv, share, path)
     }
 
     private fun readLocation(m: Map<String, String>, prefix: String, fallbackName: String? = null): BrowseLocation? =
@@ -217,34 +146,21 @@ class FavoritesStore(
                 val path = m["${prefix}Path"]
                 val title = m["${prefix}Title"] ?: fallbackName
                 val root = m["${prefix}Root"] ?: path
-                if (path != null && title != null && root != null) {
-                    BrowseLocation.LocalFolder(path, title, root)
-                } else {
-                    null
-                }
+                if (path != null && title != null && root != null) BrowseLocation.LocalFolder(path, title, root) else null
             }
-            "smbsrv" -> readServer(m, "${prefix}Srv_")?.let { BrowseLocation.SmbServer(it) }
+            "smbsrv" -> readServer(m, "${prefix}Srv_")?.let(BrowseLocation::SmbServer)
             "smb" -> {
                 val srv = readServer(m, "${prefix}Srv_")
                 val share = m["${prefix}Share"]
-                val rel = m["${prefix}Rel"] ?: ""
                 val title = m["${prefix}Title"] ?: fallbackName
-                if (srv != null && share != null && title != null) {
-                    BrowseLocation.SmbFolder(srv, share, rel, title)
-                } else {
-                    null
-                }
+                if (srv != null && share != null && title != null) BrowseLocation.SmbFolder(srv, share, m["${prefix}Rel"] ?: "", title) else null
             }
             "upnp" -> {
                 val srv = readServer(m, "${prefix}Srv_")
                 val objId = m["${prefix}ObjId"]
                 val title = m["${prefix}Title"] ?: fallbackName
                 val locKey = m["${prefix}Key"]
-                if (srv != null && objId != null && title != null && locKey != null) {
-                    BrowseLocation.UpnpFolder(srv, objId, title, locKey)
-                } else {
-                    null
-                }
+                if (srv != null && objId != null && title != null && locKey != null) BrowseLocation.UpnpFolder(srv, objId, title, locKey) else null
             }
             else -> null
         }
@@ -257,78 +173,13 @@ class FavoritesStore(
         val addedAtMs = m["addedAtMs"]?.toLongOrNull() ?: 0L
         val sizeBytes = m["sizeBytes"]?.toLongOrNull() ?: 0L
         val lastModifiedMs = m["lastModifiedMs"]?.toLongOrNull() ?: 0L
-        val subtitle = m["subtitle"]
-
-        val thumb: ThumbnailRef? = when (m["thumbType"]) {
-            "http" -> m["thumbUrl"]?.let { ThumbnailRef.HttpUrl(it) }
-            "smbfile" -> {
-                val srv = readServer(m, "thumbSrv_")
-                val share = m["thumbShare"]
-                val path = m["thumbPath"]
-                if (srv != null && share != null && path != null) ThumbnailRef.SmbFile(srv, share, path) else null
-            }
-            "smbdir" -> {
-                val srv = readServer(m, "thumbSrv_")
-                val share = m["thumbShare"]
-                val dir = m["thumbDir"]
-                if (srv != null && share != null && dir != null) ThumbnailRef.SmbFolderArt(srv, share, dir) else null
-            }
-            "localfile" -> m["thumbPath"]?.let { ThumbnailRef.LocalFile(it) }
-            "localdir" -> m["thumbDir"]?.let { ThumbnailRef.LocalFolderArt(it) }
-            else -> null
-        }
-
-        val playback: PlaybackTarget? = when (m["playType"]) {
-            "url" -> {
-                val url = m["playUrl"]
-                val title = m["playTitle"] ?: name
-                if (url != null) PlaybackTarget.DirectUrl(url, title) else null
-            }
-            "local" -> {
-                val path = m["playPath"]
-                val title = m["playTitle"] ?: name
-                val size = m["playSize"]?.toLongOrNull() ?: sizeBytes
-                val subs = m["playSubs"]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
-                if (path != null) PlaybackTarget.LocalFile(path, title, size, subs) else null
-            }
-            "smb" -> {
-                val srv = readServer(m, "playSrv_")
-                val share = m["playShare"]
-                val path = m["playPath"]
-                val title = m["playTitle"] ?: name
-                val size = m["playSize"]?.toLongOrNull() ?: sizeBytes
-                val subs = m["playSubs"]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
-                if (srv != null && share != null && path != null) {
-                    PlaybackTarget.SmbFile(srv, share, path, title, size, subs)
-                } else {
-                    null
-                }
-            }
-            else -> null
-        }
-
-        val childLoc: BrowseLocation? = readLocation(m, "loc", fallbackName = name)
-
+        val playback = readPlayback(m, name, sizeBytes)
+        val childLoc = readLocation(m, "loc", fallbackName = name)
         if (playback == null && childLoc == null) return null
 
         val ancCount = m["ancCount"]?.toIntOrNull() ?: 0
-        val ancestorTrail = if (ancCount > 0) {
-            (0 until ancCount).mapNotNull { idx -> readLocation(m, "anc${idx}_") }
-        } else {
-            emptyList()
-        }
-
-        val item = BrowseItem(
-            id = id,
-            name = name,
-            kind = kind,
-            sizeBytes = sizeBytes,
-            lastModifiedMs = lastModifiedMs,
-            thumbnail = thumb,
-            playbackTarget = playback,
-            childLocation = childLoc,
-            subtitle = subtitle,
-        )
+        val ancestorTrail = if (ancCount > 0) (0 until ancCount).mapNotNull { idx -> readLocation(m, "anc${idx}_") } else emptyList()
+        val item = BrowseItem(id, name, kind, sizeBytes, lastModifiedMs, readThumb(m), playback, childLoc, m["subtitle"])
         return StoredFavorite(key, item, addedAtMs, ancestorTrail)
     }
 
@@ -349,16 +200,7 @@ class FavoritesStore(
         val proto = runCatching { Protocol.valueOf(m["${prefix}proto"] ?: "") }.getOrNull() ?: return null
         val host = m["${prefix}host"] ?: return null
         val port = m["${prefix}port"]?.toIntOrNull() ?: return null
-        return RemoteServer(
-            id = id,
-            name = name,
-            protocol = proto,
-            host = host,
-            port = port,
-            controlUrl = m["${prefix}ctrl"],
-            serviceType = m["${prefix}svc"],
-            iconUrl = m["${prefix}icon"],
-        )
+        return RemoteServer(id, name, proto, host, port, m["${prefix}ctrl"], m["${prefix}svc"], m["${prefix}icon"])
     }
 
     companion object {
@@ -372,13 +214,7 @@ class FavoritesStore(
                 val srvLoc = BrowseLocation.SmbServer(location.server)
                 add(srvLoc)
                 if (location.relativePath.isNotEmpty()) {
-                    var cur = srvLoc.share(location.share)
-                    add(cur)
-                    val segments = location.relativePath.split('/').filter { it.isNotEmpty() }
-                    for (i in 0 until (segments.size - 1)) {
-                        cur = cur.child(segments[i])
-                        add(cur)
-                    }
+                    addParentSegments(srvLoc.share(location.share), location.relativePath) { cur, seg -> cur.child(seg) }
                 }
             }
             is BrowseLocation.LocalFolder -> buildList {
@@ -386,14 +222,7 @@ class FavoritesStore(
                 val absClean = location.absolutePath.trimEnd('/')
                 if (rootClean.isNotEmpty() && absClean.startsWith("$rootClean/")) {
                     val rootName = rootClean.substringAfterLast('/').ifEmpty { "Storage" }
-                    var cur = BrowseLocation.LocalFolder(rootClean, rootName, location.rootPath)
-                    add(cur)
-                    val rel = absClean.removePrefix("$rootClean/")
-                    val segments = rel.split('/').filter { it.isNotEmpty() }
-                    for (i in 0 until (segments.size - 1)) {
-                        cur = cur.child(segments[i])
-                        add(cur)
-                    }
+                    addParentSegments(BrowseLocation.LocalFolder(rootClean, rootName, location.rootPath), absClean.removePrefix("$rootClean/")) { cur, seg -> cur.child(seg) }
                 }
             }
             is BrowseLocation.UpnpFolder -> {
@@ -403,14 +232,16 @@ class FavoritesStore(
             else -> emptyList()
         }
 
-        fun keyOf(item: BrowseItem): String {
-            item.childLocation?.let { return it.pathKey }
-            return when (val p = item.playbackTarget) {
-                is PlaybackTarget.LocalFile -> "file:local:${p.path}"
-                is PlaybackTarget.SmbFile -> "file:smb:${p.server.id}:${p.share}:${p.path}"
-                is PlaybackTarget.DirectUrl -> "file:url:${p.url}"
-                null -> item.id
+        private fun <L : BrowseLocation> MutableList<BrowseLocation>.addParentSegments(start: L, path: String, childOf: (L, String) -> L) {
+            var cur = start
+            add(cur)
+            path.split('/').filter { it.isNotEmpty() }.dropLast(1).forEach { seg ->
+                cur = childOf(cur, seg)
+                add(cur)
             }
         }
+
+        fun keyOf(item: BrowseItem): String =
+            item.childLocation?.pathKey ?: item.playbackTarget?.identityKey ?: item.id
     }
 }

@@ -20,8 +20,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,7 +44,7 @@ class DefaultFolderListingSource(
     private val credsProvider: (RemoteServer) -> SmbCredentials?,
     private val localFileClient: LocalFileClient = LocalFileClient(),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-) : FolderListingSource {
+) : FolderListingSource, DirectoryItemsSource {
     override suspend fun scanFolder(location: BrowseLocation, deadlineMs: Long): FolderScanResult? {
         directoryCache.getFolder(location.pathKey)?.let { cached ->
             return FolderScanResult(
@@ -54,22 +52,16 @@ class DefaultFolderListingSource(
                 childFolders = cached.mapNotNull { if (it.kind == ItemKind.FOLDER) it.childLocation else null },
             )
         }
-        return try {
+        return runSafely(location) {
             when (location) {
-                is BrowseLocation.LocalFolder -> {
-                    val scan = localFileClient.scanDirectoryForCount(location) ?: return null
-                    FolderScanResult(
-                        playableFileCount = scan.playableFileCount,
-                        childFolders = scan.childFolderNames.map { location.child(it) },
-                    )
+                is BrowseLocation.LocalFolder -> localFileClient.scanDirectoryForCount(location)?.let { scan ->
+                    FolderScanResult(scan.playableFileCount, scan.childFolderNames.map(location::child))
                 }
                 is BrowseLocation.SmbFolder -> {
                     val creds = credsProvider(location.server) ?: SmbCredentials.GUEST
-                    val scan = smbClient.scanDirectoryForCount(location, creds) ?: return null
-                    FolderScanResult(
-                        playableFileCount = scan.playableFileCount,
-                        childFolders = scan.childFolderNames.map { location.child(it) },
-                    )
+                    smbClient.scanDirectoryForCount(location, creds)?.let { scan ->
+                        FolderScanResult(scan.playableFileCount, scan.childFolderNames.map(location::child))
+                    }
                 }
                 is BrowseLocation.UpnpFolder -> {
                     val bounded = upnpClient.browseBounded(location, deadlineMs, clockMs)
@@ -81,12 +73,41 @@ class DefaultFolderListingSource(
                 }
                 else -> null
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Log.w(TAG, "Folder scan failed for ${location.pathKey}: ${t.javaClass.simpleName}: ${t.message}")
-            null
         }
+    }
+
+    override suspend fun listItems(location: BrowseLocation, deadlineMs: Long): DirectoryListResult? {
+        directoryCache.getFolder(location.pathKey)?.let { return DirectoryListResult(it, truncated = false) }
+        return runSafely(location) {
+            when (location) {
+                is BrowseLocation.LocalFolder -> {
+                    val items = localFileClient.listDirectory(location)
+                    directoryCache.putFolder(location.pathKey, items)
+                    DirectoryListResult(items, truncated = false)
+                }
+                is BrowseLocation.SmbFolder -> {
+                    val creds = credsProvider(location.server) ?: SmbCredentials.GUEST
+                    val items = smbClient.listDirectory(location, creds)
+                    directoryCache.putFolder(location.pathKey, items)
+                    DirectoryListResult(items, truncated = false)
+                }
+                is BrowseLocation.UpnpFolder -> {
+                    val bounded = upnpClient.browseBounded(location, deadlineMs, clockMs)
+                    if (!bounded.truncated) directoryCache.putFolder(location.pathKey, bounded.items)
+                    DirectoryListResult(bounded.items, truncated = bounded.truncated)
+                }
+                else -> null
+            }
+        }
+    }
+
+    private inline fun <T> runSafely(location: BrowseLocation, block: () -> T?): T? = try {
+        block()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Log.w(TAG, "Directory scan failed for ${location.pathKey}: ${t.javaClass.simpleName}: ${t.message}")
+        null
     }
 
     companion object {
@@ -114,9 +135,11 @@ class FolderCountLoader(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
-    private val folderLoadActive = MutableStateFlow(false)
-    private val busyState = MutableStateFlow(false)
-    private val visibleBusyState = MutableStateFlow(false)
+    private val folderLoadIdle = IdleTracker(initiallyIdle = true)
+    private val idleTracker = IdleTracker(initiallyIdle = true)
+    private val visibleIdleTracker = IdleTracker(initiallyIdle = true)
+    private val visiblePriorityGate = PriorityGate.fromTracker(folderLoadIdle) +
+        PriorityGate.of(isThumbsIdle, awaitThumbsIdle)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val listeners = CopyOnWriteArrayList<(String, FolderCount) -> Unit>()
 
@@ -138,37 +161,25 @@ class FolderCountLoader(
     private var currentRunningJob: Job? = null
 
     val isIdle: Boolean
-        get() = !busyState.value
+        get() = idleTracker.isIdle
 
     val isVisibleIdle: Boolean
-        get() = !visibleBusyState.value
+        get() = visibleIdleTracker.isIdle
 
-    suspend fun awaitIdle(settleMs: Long = 200L) {
-        while (true) {
-            busyState.first { !it }
-            if (settleMs <= 0L) return
-            delay(settleMs)
-            if (!busyState.value) return
-        }
-    }
+    suspend fun awaitIdle(settleMs: Long = IdleTracker.DEFAULT_SETTLE_MS) =
+        idleTracker.awaitIdle(settleMs)
 
-    suspend fun awaitVisibleIdle(settleMs: Long = 200L) {
-        while (true) {
-            visibleBusyState.first { !it }
-            if (settleMs <= 0L) return
-            delay(settleMs)
-            if (!visibleBusyState.value) return
-        }
-    }
+    suspend fun awaitVisibleIdle(settleMs: Long = IdleTracker.DEFAULT_SETTLE_MS) =
+        visibleIdleTracker.awaitIdle(settleMs)
 
     private fun updateBusyLocked() {
         val visibleBusy = pendingQueue.isNotEmpty() || (currentRunningJob != null && currentRunningIsVisible)
-        visibleBusyState.value = visibleBusy
-        busyState.value = visibleBusy || backgroundQueue.isNotEmpty() || currentRunningJob != null || workerJob?.isActive == true
+        visibleIdleTracker.isIdle = !visibleBusy
+        idleTracker.isIdle = !(visibleBusy || backgroundQueue.isNotEmpty() || currentRunningJob != null || workerJob?.isActive == true)
     }
 
     fun setFolderLoadActive(active: Boolean) {
-        folderLoadActive.value = active
+        folderLoadIdle.isIdle = !active
     }
 
     fun getCached(pathKey: String): FolderCount? = (cache[pathKey] as? CacheEntry.Ready)?.count
@@ -187,10 +198,7 @@ class FolderCountLoader(
         synchronized(queueLock) {
             backgroundQueue.clear()
             for (loc in locations) {
-                if (loc !is BrowseLocation.SmbFolder &&
-                    loc !is BrowseLocation.UpnpFolder &&
-                    loc !is BrowseLocation.LocalFolder
-                ) continue
+                if (!loc.isCountableFolder) continue
                 val key = loc.pathKey
                 if (cache.containsKey(key)) continue
                 if (currentRunningPathKey == key) continue
@@ -206,10 +214,7 @@ class FolderCountLoader(
     }
 
     fun request(location: BrowseLocation) {
-        if (location !is BrowseLocation.SmbFolder &&
-            location !is BrowseLocation.UpnpFolder &&
-            location !is BrowseLocation.LocalFolder
-        ) return
+        if (!location.isCountableFolder) return
         val pathKey = location.pathKey
         if (cache.containsKey(pathKey)) return
         var bgJobToPreempt: Job? = null
@@ -314,7 +319,7 @@ class FolderCountLoader(
                     pendingQueue.isNotEmpty()
                 }
                 if (hasVisible) {
-                    awaitPriorityIdle()
+                    visiblePriorityGate.awaitOpen(settleMs)
                 } else {
                     awaitBackgroundIdle()
                 }
@@ -406,26 +411,14 @@ class FolderCountLoader(
         }
     }
 
-    private suspend fun awaitPriorityIdle() {
-        while (true) {
-            folderLoadActive.first { !it }
-            awaitThumbsIdle(settleMs)
-            if (!folderLoadActive.value && isThumbsIdle()) {
-                return
-            }
-        }
-    }
-
     private suspend fun awaitBackgroundIdle() {
         while (true) {
-            folderLoadActive.first { !it }
-            awaitThumbsIdle(settleMs)
+            visiblePriorityGate.awaitOpen(settleMs)
             if (synchronized(queueLock) { pendingQueue.isNotEmpty() }) {
-                if (!folderLoadActive.value && isThumbsIdle()) return
-                continue
+                return
             }
             awaitBackgroundPriorityIdle(settleMs)
-            if (!folderLoadActive.value && isThumbsIdle() &&
+            if (visiblePriorityGate.isOpen() &&
                 (isBackgroundPriorityIdle() || synchronized(queueLock) { pendingQueue.isNotEmpty() })
             ) {
                 return
@@ -454,15 +447,15 @@ class FolderCountLoader(
         val rootNode = ScanNode(root)
         val queue = ArrayDeque<Pair<ScanNode, Int>>()
         val visited = HashSet<String>()
-        visitKeyOf(root)?.let { visited += it }
+        root.visitKey()?.let { visited += it }
         queue.addLast(rootNode to 0)
 
         var activeElapsedMs = 0L
 
         while (queue.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
-            if (folderLoadActive.value || !isThumbsIdle()) {
-                awaitPriorityIdle()
+            if (!visiblePriorityGate.isOpen()) {
+                visiblePriorityGate.awaitOpen(settleMs)
                 currentCoroutineContext().ensureActive()
             }
             val remainingMs = maxDurationMs - activeElapsedMs
@@ -505,7 +498,7 @@ class FolderCountLoader(
                     node.truncated = true
                 } else {
                     for (child in scan.childFolders) {
-                        val visitKey = visitKeyOf(child)
+                        val visitKey = child.visitKey()
                         if (visitKey == null || visited.add(visitKey)) {
                             val childNode = ScanNode(child)
                             node.children += childNode
@@ -546,13 +539,6 @@ class FolderCountLoader(
             }
         }
         return result
-    }
-
-    private fun visitKeyOf(loc: BrowseLocation): String? = when (loc) {
-        is BrowseLocation.UpnpFolder -> "upnp:${loc.server.id}:${loc.objectId}"
-        is BrowseLocation.SmbFolder -> loc.pathKey
-        is BrowseLocation.LocalFolder -> loc.pathKey
-        else -> null
     }
 
     companion object {

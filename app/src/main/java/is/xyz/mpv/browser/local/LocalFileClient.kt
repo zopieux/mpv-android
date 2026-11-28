@@ -9,6 +9,7 @@ import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.ItemKind
 import `is`.xyz.mpv.browser.model.MediaFileFilter
 import `is`.xyz.mpv.browser.model.PlaybackTarget
+import `is`.xyz.mpv.browser.model.SidecarMediaIndex
 import `is`.xyz.mpv.browser.model.ThumbnailRef
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -62,8 +63,7 @@ class LocalFileClient {
 
             val folders = mutableListOf<File>()
             val playableFiles = mutableListOf<Pair<File, ItemKind>>()
-            val thumbByLowerName = HashMap<String, File>()
-            val subtitleFiles = mutableListOf<File>()
+            val sidecars = SidecarMediaIndex<File>()
 
             for (entry in rawFiles) {
                 val name = entry.name
@@ -74,10 +74,8 @@ class LocalFileClient {
                     val kind = MediaFileFilter.classifyPlayableKind(name)
                     if (kind != null) {
                         playableFiles += entry to kind
-                    } else if (MediaFileFilter.isThumbnailFile(name)) {
-                        thumbByLowerName[name.lowercase()] = entry
-                    } else if (MediaFileFilter.isSubtitleFile(name)) {
-                        subtitleFiles += entry
+                    } else {
+                        sidecars.addIfSidecar(name, entry)
                     }
                 }
             }
@@ -98,8 +96,8 @@ class LocalFileClient {
 
             for ((file, kind) in playableFiles) {
                 val baseLower = MediaFileFilter.baseNameOf(file.name).lowercase()
-                val sidecarThumb = findSidecarThumbnail(baseLower, thumbByLowerName)
-                val sidecarSubs = findSidecarSubtitles(baseLower, subtitleFiles)
+                val sidecarThumb = sidecars.findThumbnail(baseLower)
+                val sidecarSubs = sidecars.findSubtitles(baseLower)
                 val size = file.length().coerceAtLeast(0L)
                 result += BrowseItem(
                     id = "localfile:${file.absolutePath}",
@@ -137,23 +135,4 @@ class LocalFileClient {
             }
             LocalCountScan(playableCount, childFolders)
         }
-
-    private fun findSidecarThumbnail(baseLower: String, thumbByLowerName: Map<String, File>): File? {
-        if (thumbByLowerName.isEmpty()) return null
-        val prefixes = listOf(baseLower, "$baseLower-thumb", "$baseLower-poster")
-        for (prefix in prefixes) {
-            for (ext in MediaFileFilter.THUMBNAIL_EXTS) {
-                thumbByLowerName["$prefix.$ext"]?.let { return it }
-            }
-        }
-        return null
-    }
-
-    private fun findSidecarSubtitles(baseLower: String, subtitleFiles: List<File>): List<File> {
-        if (subtitleFiles.isEmpty()) return emptyList()
-        return subtitleFiles.filter { sub ->
-            val subBase = MediaFileFilter.baseNameOf(sub.name).lowercase()
-            subBase == baseLower || subBase.startsWith("$baseLower.")
-        }
-    }
 }

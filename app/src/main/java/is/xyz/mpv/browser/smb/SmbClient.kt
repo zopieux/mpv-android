@@ -28,6 +28,7 @@ import `is`.xyz.mpv.browser.model.ItemKind
 import `is`.xyz.mpv.browser.model.MediaFileFilter
 import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.RemoteServer
+import `is`.xyz.mpv.browser.model.SidecarMediaIndex
 import `is`.xyz.mpv.browser.model.ThumbnailRef
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import kotlinx.coroutines.Dispatchers
@@ -61,8 +62,8 @@ class SmbClient : Closeable {
     private val smbClient = SMBClient(
         SmbConfig.builder()
             .withSecurityProvider(BCSecurityProvider())
-            .withTimeout(15, TimeUnit.SECONDS)
-            .withSoTimeout(20, TimeUnit.SECONDS)
+            .withTimeout(SMB_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .withSoTimeout(SMB_SO_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build(),
     )
 
@@ -144,14 +145,13 @@ class SmbClient : Closeable {
 
             val dirs = mutableListOf<com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation>()
             val playableFiles = mutableListOf<com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation>()
-            val thumbByLowerName = HashMap<String, String>()
-            val subsByPrefix = HashMap<String, MutableList<String>>()
+            val sidecars = SidecarMediaIndex<String>()
             var hasEaDir = false
 
             for (entry in rawEntries) {
                 val name = entry.fileName ?: continue
                 if (name == "." || name == "..") continue
-                if (name.equals("@eaDir", ignoreCase = true)) {
+                if (name.equals(SYNO_EADIR_NAME, ignoreCase = true)) {
                     hasEaDir = true
                 }
 
@@ -162,23 +162,8 @@ class SmbClient : Closeable {
                 }
 
                 val childRelPath = joinRelative(location.relativePath, name)
-                when {
-                    MediaFileFilter.isThumbnailFile(name) -> {
-                        thumbByLowerName[name.lowercase()] = childRelPath
-                    }
-                    MediaFileFilter.isSubtitleFile(name) -> {
-                        val lowerName = name.lowercase()
-                        val subBase = MediaFileFilter.baseNameOf(lowerName)
-                        subsByPrefix.getOrPut(subBase) { mutableListOf() }.add(childRelPath)
-                        val dotBeforeLang = subBase.lastIndexOf('.')
-                        if (dotBeforeLang > 0) {
-                            subsByPrefix.getOrPut(subBase.substring(0, dotBeforeLang)) { mutableListOf() }
-                                .add(childRelPath)
-                        }
-                    }
-                    MediaFileFilter.classifyPlayableKind(name) != null -> {
-                        playableFiles += entry
-                    }
+                if (!sidecars.addIfSidecar(name, childRelPath) && MediaFileFilter.classifyPlayableKind(name) != null) {
+                    playableFiles += entry
                 }
             }
 
@@ -201,11 +186,11 @@ class SmbClient : Closeable {
                 val kind = MediaFileFilter.classifyPlayableKind(name) ?: continue
                 val childRelPath = joinRelative(location.relativePath, name)
                 val baseLower = MediaFileFilter.baseNameOf(name).lowercase()
-                val sidecarThumb = findSidecarThumbnail(baseLower, thumbByLowerName)
+                val sidecarThumb = sidecars.findThumbnail(baseLower)
                     ?: if (hasEaDir) {
-                        joinRelative(location.relativePath, "@eaDir/$name/SYNOFILE_THUMB_M.jpg")
+                        joinRelative(location.relativePath, "$SYNO_EADIR_NAME/$name/$SYNO_THUMB_FILE")
                     } else null
-                val matchingSubs = subsByPrefix[baseLower]?.distinct().orEmpty()
+                val matchingSubs = sidecars.findSubtitles(baseLower)
 
                 items += BrowseItem(
                     id = "${location.pathKey}/$name",
@@ -261,7 +246,7 @@ class SmbClient : Closeable {
         share: String,
         relativePath: String,
         creds: SmbCredentials,
-        maxBytes: Int = 2 * 1024 * 1024,
+        maxBytes: Int = DEFAULT_MAX_READ_BYTES,
     ): ByteArray? = withSession(server, creds) { pooled ->
         val diskShare = openDiskShare(pooled, share)
         val smbPath = toSmbPath(relativePath)
@@ -278,7 +263,7 @@ class SmbClient : Closeable {
                 val fileSize = runCatching { file.fileInformation.standardInformation.endOfFile }.getOrDefault(0L)
                 val targetLimit = if (fileSize > 0L) minOf(fileSize, maxBytes.toLong()).toInt() else maxBytes
                 val out = ByteArrayOutputStream()
-                val buf = ByteArray(65536)
+                val buf = ByteArray(READ_CHUNK_BYTES)
                 var offset = 0L
                 while (out.size() < targetLimit) {
                     val toRead = minOf(buf.size, targetLimit - out.size())
@@ -462,13 +447,8 @@ class SmbClient : Closeable {
 
     private fun shouldResetSession(t: Throwable, pooled: PooledSession): Boolean {
         if (!pooled.connection.isConnected) return true
-        var cur: Throwable? = t
-        while (cur != null) {
-            when (cur) {
-                is SMBApiException -> return cur.status in SESSION_RESET_STATUSES || cur.statusCode in SESSION_RESET_CODES
-                is SMB2Exception -> return cur.status in SESSION_RESET_STATUSES || cur.statusCode in SESSION_RESET_CODES
-            }
-            cur = cur.cause
+        t.visitSmbStatus { status, code, _ ->
+            return status in SESSION_RESET_STATUSES || code in SESSION_RESET_CODES
         }
         return true
     }
@@ -477,23 +457,23 @@ class SmbClient : Closeable {
         e.status in NON_FATAL_READ_STATUSES || e.statusCode in NON_FATAL_READ_CODES
 
     private fun rethrowIfAuth(t: Throwable): Throwable {
-        var cur: Throwable? = t
+        t.visitSmbStatus { status, code, msg ->
+            if (status in AUTH_ERROR_STATUSES || code in AUTH_ERROR_CODES) {
+                return SmbAuthException(msg ?: "SMB authentication failed", t)
+            }
+        }
+        return t
+    }
+
+    private inline fun Throwable.visitSmbStatus(onStatus: (NtStatus?, Long, String?) -> Unit) {
+        var cur: Throwable? = this
         while (cur != null) {
             when (cur) {
-                is SMBApiException -> {
-                    if (cur.status in AUTH_ERROR_STATUSES || cur.statusCode in AUTH_ERROR_CODES) {
-                        return SmbAuthException(cur.message ?: "SMB authentication failed", t)
-                    }
-                }
-                is SMB2Exception -> {
-                    if (cur.status in AUTH_ERROR_STATUSES || cur.statusCode in AUTH_ERROR_CODES) {
-                        return SmbAuthException(cur.message ?: "SMB authentication failed", t)
-                    }
-                }
+                is SMBApiException -> onStatus(cur.status, cur.statusCode, cur.message)
+                is SMB2Exception -> onStatus(cur.status, cur.statusCode, cur.message)
             }
             cur = cur.cause
         }
-        return t
     }
 
     private class SmbjPipeRpcTransport(
@@ -510,16 +490,6 @@ class SmbClient : Closeable {
             pipe.read(packetIn)
     }
 
-    private fun findSidecarThumbnail(baseLower: String, thumbByLowerName: Map<String, String>): String? {
-        val prefixes = listOf(baseLower, "$baseLower-thumb", "$baseLower-poster")
-        for (prefix in prefixes) {
-            for (ext in MediaFileFilter.THUMBNAIL_EXTS) {
-                thumbByLowerName["$prefix.$ext"]?.let { return it }
-            }
-        }
-        return null
-    }
-
     private fun joinRelative(base: String, child: String): String {
         val cleanBase = base.trim('/')
         val cleanChild = child.trim('/')
@@ -533,6 +503,12 @@ class SmbClient : Closeable {
         private const val TAG = "SmbClient"
         private const val STYPE_MASK = 0x0FFFFFFF
         private const val STYPE_DISKTREE = 0
+        private const val SMB_TIMEOUT_SEC = 15L
+        private const val SMB_SO_TIMEOUT_SEC = 20L
+        private const val DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
+        private const val READ_CHUNK_BYTES = 64 * 1024
+        private const val SYNO_EADIR_NAME = "@eaDir"
+        private const val SYNO_THUMB_FILE = "SYNOFILE_THUMB_M.jpg"
 
         private val AUTH_ERROR_STATUSES = setOf(
             NtStatus.STATUS_LOGON_FAILURE,

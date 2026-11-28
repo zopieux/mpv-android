@@ -17,6 +17,15 @@ data class SortSpec(
 ) {
     companion object {
         val DEFAULT = SortSpec(SortField.DATE_MODIFIED, SortOrder.DESC)
+
+        val ALL_OPTIONS: List<SortSpec> = listOf(
+            SortSpec(SortField.NAME, SortOrder.ASC),
+            SortSpec(SortField.NAME, SortOrder.DESC),
+            SortSpec(SortField.DATE_MODIFIED, SortOrder.ASC),
+            SortSpec(SortField.DATE_MODIFIED, SortOrder.DESC),
+            SortSpec(SortField.SIZE, SortOrder.ASC),
+            SortSpec(SortField.SIZE, SortOrder.DESC),
+        )
     }
 }
 

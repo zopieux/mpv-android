@@ -19,11 +19,12 @@ import `is`.xyz.mpv.browser.prefs.SharedPreferencesKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentialStore
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
-import `is`.xyz.mpv.browser.ui.DefaultDirectoryItemsSource
+import `is`.xyz.mpv.browser.ui.BrowserWorkCoordinator
 import `is`.xyz.mpv.browser.ui.DefaultFolderListingSource
 import `is`.xyz.mpv.browser.ui.DirectorySearchEngine
 import `is`.xyz.mpv.browser.ui.FfmpegVideoThumbnailGenerator
 import `is`.xyz.mpv.browser.ui.FolderCountLoader
+import `is`.xyz.mpv.browser.ui.PriorityGate
 import `is`.xyz.mpv.browser.ui.ThumbnailFetcher
 import `is`.xyz.mpv.browser.ui.ThumbnailLoader
 import `is`.xyz.mpv.browser.ui.ThumbnailPrefetcher
@@ -66,6 +67,8 @@ object BrowserServices {
     lateinit var videoPreviewLoader: VideoPreviewLoader
         private set
     lateinit var directorySearchEngine: DirectorySearchEngine
+        private set
+    lateinit var workCoordinator: BrowserWorkCoordinator
         private set
 
     fun init(context: Context) {
@@ -118,16 +121,23 @@ object BrowserServices {
                 videoGenerator = videoThumbnailGenerator,
                 videoDurationCache = videoDurationCache,
                 failureStore = failureStore,
-                maxVideoGenConcurrency = 2,
+            )
+            val thumbsIdleGate = PriorityGate.of({ thumbnailLoader.isIdle }, { thumbnailLoader.awaitIdle(it) })
+            val visibleCountsIdleGate = PriorityGate.of({ folderCountLoader.isVisibleIdle }, { folderCountLoader.awaitVisibleIdle(it) })
+            val allCountsIdleGate = PriorityGate.of({ folderCountLoader.isIdle }, { folderCountLoader.awaitIdle(it) })
+            val prefetchIdleGate = PriorityGate.of({ thumbnailPrefetcher.isIdle }, { thumbnailPrefetcher.awaitIdle(it) })
+            val focusedPreviewGate = thumbsIdleGate + visibleCountsIdleGate
+            val backgroundPreviewGate = thumbsIdleGate + prefetchIdleGate + allCountsIdleGate
+
+            val directorySource = DefaultFolderListingSource(
+                smbClient = smbClient,
+                upnpClient = upnpClient,
+                directoryCache = directoryCache,
+                credsProvider = { server -> smbCredentialStore.get(server) },
+                localFileClient = localFileClient,
             )
             folderCountLoader = FolderCountLoader(
-                listingSource = DefaultFolderListingSource(
-                    smbClient = smbClient,
-                    upnpClient = upnpClient,
-                    directoryCache = directoryCache,
-                    credsProvider = { server -> smbCredentialStore.get(server) },
-                    localFileClient = localFileClient,
-                ),
+                listingSource = directorySource,
                 isThumbsIdle = { thumbnailLoader.isIdle },
                 awaitThumbsIdle = { ms -> thumbnailLoader.awaitIdle(ms) },
                 isBackgroundPriorityIdle = { thumbnailPrefetcher.isIdle },
@@ -141,48 +151,25 @@ object BrowserServices {
                 isAlreadyCachedOrDone = { primary, fallback ->
                     thumbnailLoader.isPrimaryOrFallbackCachedOrExhausted(primary, fallback)
                 },
-                isHigherPriorityIdle = { thumbnailLoader.isIdle && folderCountLoader.isVisibleIdle },
-                awaitHigherPriorityIdle = { ms ->
-                    while (true) {
-                        thumbnailLoader.awaitIdle(ms)
-                        folderCountLoader.awaitVisibleIdle(ms)
-                        if (thumbnailLoader.isIdle && folderCountLoader.isVisibleIdle) break
-                    }
-                },
+                isHigherPriorityIdle = focusedPreviewGate.isOpen,
+                awaitHigherPriorityIdle = { ms -> focusedPreviewGate.awaitOpen(ms) },
             )
             videoPreviewLoader = VideoPreviewLoader(
                 generateFrame = { ref, cancelFlag -> thumbnailLoader.generateVideoFrameToDisk(ref, cancelFlag) },
                 isFrameCached = { ref -> thumbnailLoader.isCachedOnDisk(ref) },
                 isFrameSuppressed = { ref -> thumbnailLoader.isVideoFrameSuppressed(ref) },
-                isFocusedPriorityIdle = { thumbnailLoader.isIdle && folderCountLoader.isVisibleIdle },
-                awaitFocusedPriorityIdle = { ms ->
-                    while (true) {
-                        thumbnailLoader.awaitIdle(ms)
-                        folderCountLoader.awaitVisibleIdle(ms)
-                        if (thumbnailLoader.isIdle && folderCountLoader.isVisibleIdle) break
-                    }
-                },
-                isHigherPriorityIdle = {
-                    thumbnailLoader.isIdle && thumbnailPrefetcher.isIdle && folderCountLoader.isIdle
-                },
-                awaitHigherPriorityIdle = { ms ->
-                    while (true) {
-                        thumbnailLoader.awaitIdle(ms)
-                        thumbnailPrefetcher.awaitIdle(ms)
-                        folderCountLoader.awaitIdle(ms)
-                        if (thumbnailLoader.isIdle && thumbnailPrefetcher.isIdle && folderCountLoader.isIdle) break
-                    }
-                },
+                isFocusedPriorityIdle = focusedPreviewGate.isOpen,
+                awaitFocusedPriorityIdle = { ms -> focusedPreviewGate.awaitOpen(ms) },
+                isHigherPriorityIdle = backgroundPreviewGate.isOpen,
+                awaitHigherPriorityIdle = { ms -> backgroundPreviewGate.awaitOpen(ms) },
             )
-            directorySearchEngine = DirectorySearchEngine(
-                itemsSource = DefaultDirectoryItemsSource(
-                    smbClient = smbClient,
-                    upnpClient = upnpClient,
-                    directoryCache = directoryCache,
-                    credsProvider = { server -> smbCredentialStore.get(server) },
-                    localFileClient = localFileClient,
-                ),
+            workCoordinator = BrowserWorkCoordinator(
+                thumbnailLoader = thumbnailLoader,
+                thumbnailPrefetcher = thumbnailPrefetcher,
+                folderCountLoader = folderCountLoader,
+                videoPreviewLoader = videoPreviewLoader,
             )
+            directorySearchEngine = DirectorySearchEngine(itemsSource = directorySource)
             initialized = true
         }
     }

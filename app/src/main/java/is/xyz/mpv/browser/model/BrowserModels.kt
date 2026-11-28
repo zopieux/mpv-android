@@ -1,7 +1,6 @@
 package `is`.xyz.mpv.browser.model
 
 import `is`.xyz.mpv.Utils
-import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -71,6 +70,15 @@ sealed class BrowseLocation(
             return LocalFolder("$absolutePath$sep$name", name, rootPath)
         }
     }
+
+    val isCountableFolder: Boolean
+        get() = this is SmbFolder || this is UpnpFolder || this is LocalFolder
+
+    fun visitKey(): String? = when (this) {
+        is UpnpFolder -> "upnp:${server.id}:$objectId"
+        is SmbFolder, is LocalFolder -> pathKey
+        else -> null
+    }
 }
 
 private fun encodeSegment(segment: String): String =
@@ -122,13 +130,26 @@ sealed class ThumbnailRef {
 }
 
 sealed class PlaybackTarget {
-    data class DirectUrl(val url: String, val title: String) : PlaybackTarget()
+    abstract val mediaCacheKey: String
+    abstract val identityKey: String
+    open val subtitleCount: Int get() = 0
+
+    data class DirectUrl(val url: String, val title: String) : PlaybackTarget() {
+        override val mediaCacheKey: String get() = "http:$url"
+        override val identityKey: String get() = "file:url:$url"
+    }
+
     data class LocalFile(
         val path: String,
         val title: String,
         val sizeBytes: Long = 0L,
         val subtitlePaths: List<String> = emptyList(),
-    ) : PlaybackTarget()
+    ) : PlaybackTarget() {
+        override val mediaCacheKey: String get() = "local:$path:$sizeBytes"
+        override val identityKey: String get() = "file:local:$path"
+        override val subtitleCount: Int get() = subtitlePaths.size
+    }
+
     data class SmbFile(
         val server: RemoteServer,
         val share: String,
@@ -136,7 +157,11 @@ sealed class PlaybackTarget {
         val title: String,
         val sizeBytes: Long,
         val subtitlePaths: List<String> = emptyList(),
-    ) : PlaybackTarget()
+    ) : PlaybackTarget() {
+        override val mediaCacheKey: String get() = "smb:${server.id}:$share:$path:$sizeBytes"
+        override val identityKey: String get() = "file:smb:${server.id}:$share:$path"
+        override val subtitleCount: Int get() = subtitlePaths.size
+    }
 }
 
 data class BrowseItem(
@@ -153,6 +178,9 @@ data class BrowseItem(
     val isContainer: Boolean
         get() = kind == ItemKind.SERVER || kind == ItemKind.STORAGE || kind == ItemKind.FOLDER
 
+    fun countableFolderLocation(): BrowseLocation? =
+        childLocation?.takeIf { kind == ItemKind.FOLDER && it.isCountableFolder }
+
     fun fallbackVideoThumbnail(): ThumbnailRef.VideoFrame? =
         if (kind == ItemKind.VIDEO && playbackTarget != null) ThumbnailRef.VideoFrame(playbackTarget) else null
 
@@ -167,6 +195,43 @@ data class BrowseItem(
         thumbnail?.let(::add)
         addAll(previewVideoThumbnails())
     }
+}
+
+class SidecarMediaIndex<P> {
+    private val thumbsByLowerName = HashMap<String, P>()
+    private val subsByPrefix = HashMap<String, MutableList<P>>()
+
+    fun addIfSidecar(fileName: String, payload: P): Boolean {
+        if (MediaFileFilter.isThumbnailFile(fileName)) {
+            thumbsByLowerName[fileName.lowercase()] = payload
+            return true
+        }
+        if (MediaFileFilter.isSubtitleFile(fileName)) {
+            var prefix = MediaFileFilter.baseNameOf(fileName.lowercase())
+            while (prefix.isNotEmpty()) {
+                subsByPrefix.getOrPut(prefix) { mutableListOf() }.add(payload)
+                val dot = prefix.lastIndexOf('.')
+                if (dot <= 0) break
+                prefix = prefix.substring(0, dot)
+            }
+            return true
+        }
+        return false
+    }
+
+    fun findThumbnail(baseLower: String): P? {
+        if (thumbsByLowerName.isEmpty()) return null
+        val prefixes = arrayOf(baseLower, "$baseLower-thumb", "$baseLower-poster")
+        for (prefix in prefixes) {
+            for (ext in MediaFileFilter.THUMBNAIL_EXTS) {
+                thumbsByLowerName["$prefix.$ext"]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun findSubtitles(baseLower: String): List<P> =
+        subsByPrefix[baseLower]?.distinct().orEmpty()
 }
 
 object MediaFileFilter {

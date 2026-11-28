@@ -1,6 +1,5 @@
 package `is`.xyz.mpv.browser.ui
 
-import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.RemoteServer
 import `is`.xyz.mpv.browser.model.ThumbnailRef
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
@@ -10,6 +9,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 class ThumbnailFetcher(
     private val smbClient: SmbClient,
@@ -24,33 +24,31 @@ class ThumbnailFetcher(
         is ThumbnailRef.SmbFolderArt -> {
             val creds = credsProvider(ref.server) ?: SmbCredentials.GUEST
             val base = ref.dirPath.trim('/')
-            var found: ByteArray? = null
-            for (candidate in FOLDER_ART_CANDIDATES) {
-                if (cancelFlag?.get() == true) break
+            probeFolderArt(cancelFlag) { candidate ->
                 val path = if (base.isEmpty()) candidate else "$base/$candidate"
-                val bytes = smbClient.readFileBytes(ref.server, ref.share, path, creds, MAX_THUMB_BYTES)
-                if (bytes != null && bytes.isNotEmpty()) {
-                    found = bytes
-                    break
-                }
+                smbClient.readFileBytes(ref.server, ref.share, path, creds, MAX_THUMB_BYTES)
             }
-            if (cancelFlag?.get() == true) null else found
         }
         is ThumbnailRef.LocalFile -> readLocalFile(File(ref.path))
         is ThumbnailRef.LocalFolderArt -> {
             val dir = File(ref.dirPath)
-            var found: ByteArray? = null
-            for (candidate in FOLDER_ART_CANDIDATES) {
-                if (cancelFlag?.get() == true) break
-                val bytes = readLocalFile(File(dir, candidate))
-                if (bytes != null && bytes.isNotEmpty()) {
-                    found = bytes
-                    break
-                }
-            }
-            if (cancelFlag?.get() == true) null else found
+            probeFolderArt(cancelFlag) { candidate -> readLocalFile(File(dir, candidate)) }
         }
         is ThumbnailRef.VideoFrame -> null
+    }
+
+    private inline fun probeFolderArt(
+        cancelFlag: AtomicBoolean?,
+        readCandidate: (String) -> ByteArray?,
+    ): ByteArray? {
+        for (candidate in FOLDER_ART_CANDIDATES) {
+            if (cancelFlag?.get() == true) return null
+            val bytes = readCandidate(candidate)
+            if (bytes != null && bytes.isNotEmpty()) {
+                return if (cancelFlag?.get() == true) null else bytes
+            }
+        }
+        return null
     }
 
     fun cacheKey(ref: ThumbnailRef): String = when (ref) {
@@ -60,15 +58,11 @@ class ThumbnailFetcher(
         is ThumbnailRef.LocalFile -> "local:${ref.path}"
         is ThumbnailRef.LocalFolderArt -> "localdir:${ref.dirPath}"
         is ThumbnailRef.VideoFrame -> {
-            val base = when (val t = ref.target) {
-                is PlaybackTarget.DirectUrl -> "vframe:http:${t.url}"
-                is PlaybackTarget.LocalFile -> "vframe:local:${t.path}:${t.sizeBytes}"
-                is PlaybackTarget.SmbFile -> "vframe:smb:${t.server.id}:${t.share}:${t.path}:${t.sizeBytes}"
-            }
+            val base = "vframe:${ref.target.mediaCacheKey}"
             if (ref.seekFraction == ThumbnailRef.VideoFrame.DEFAULT_SEEK_FRACTION) {
                 base
             } else {
-                "$base:f${kotlin.math.round(ref.seekFraction * 100f).toInt()}"
+                "$base:f${(ref.seekFraction * SEEK_PERCENT_SCALE).roundToInt()}"
             }
         }
     }
@@ -81,15 +75,15 @@ class ThumbnailFetcher(
     private fun fetchHttp(url: String): ByteArray? {
         return runCatching {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 5000
+                connectTimeout = HTTP_CONNECT_TIMEOUT_MS
+                readTimeout = HTTP_READ_TIMEOUT_MS
                 requestMethod = "GET"
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching null
+                if (conn.responseCode !in HTTP_OK_RANGE) return@runCatching null
                 conn.inputStream.use { ins ->
                     val out = ByteArrayOutputStream()
-                    val buf = ByteArray(16384)
+                    val buf = ByteArray(IO_BUFFER_BYTES)
                     while (out.size() < MAX_THUMB_BYTES) {
                         val n = ins.read(buf, 0, minOf(buf.size, MAX_THUMB_BYTES - out.size()))
                         if (n <= 0) break
@@ -105,6 +99,11 @@ class ThumbnailFetcher(
 
     companion object {
         private const val MAX_THUMB_BYTES = 4 * 1024 * 1024
+        private const val HTTP_CONNECT_TIMEOUT_MS = 3_000
+        private const val HTTP_READ_TIMEOUT_MS = 5_000
+        private val HTTP_OK_RANGE = 200..299
+        private const val IO_BUFFER_BYTES = 16 * 1024
+        private const val SEEK_PERCENT_SCALE = 100f
         private val FOLDER_ART_CANDIDATES = listOf(
             "folder.jpg",
             "folder.png",

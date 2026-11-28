@@ -1,17 +1,8 @@
 package `is`.xyz.mpv.browser.ui
 
-import android.util.Log
-import `is`.xyz.mpv.browser.cache.DirectoryCache
-import `is`.xyz.mpv.browser.local.LocalFileClient
 import `is`.xyz.mpv.browser.model.BrowseItem
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.model.FuzzyMatcher
-import `is`.xyz.mpv.browser.model.ItemKind
-import `is`.xyz.mpv.browser.model.RemoteServer
-import `is`.xyz.mpv.browser.prefs.SmbCredentials
-import `is`.xyz.mpv.browser.smb.SmbClient
-import `is`.xyz.mpv.browser.upnp.UpnpClient
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -29,52 +20,7 @@ fun interface DirectoryItemsSource {
     suspend fun listItems(location: BrowseLocation, deadlineMs: Long): DirectoryListResult?
 }
 
-class DefaultDirectoryItemsSource(
-    private val smbClient: SmbClient,
-    private val upnpClient: UpnpClient,
-    private val directoryCache: DirectoryCache,
-    private val credsProvider: (RemoteServer) -> SmbCredentials?,
-    private val localFileClient: LocalFileClient = LocalFileClient(),
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
-) : DirectoryItemsSource {
-    override suspend fun listItems(location: BrowseLocation, deadlineMs: Long): DirectoryListResult? {
-        directoryCache.getFolder(location.pathKey)?.let { cached ->
-            return DirectoryListResult(cached, truncated = false)
-        }
-        return try {
-            when (location) {
-                is BrowseLocation.LocalFolder -> {
-                    val items = localFileClient.listDirectory(location)
-                    directoryCache.putFolder(location.pathKey, items)
-                    DirectoryListResult(items, truncated = false)
-                }
-                is BrowseLocation.SmbFolder -> {
-                    val creds = credsProvider(location.server) ?: SmbCredentials.GUEST
-                    val items = smbClient.listDirectory(location, creds)
-                    directoryCache.putFolder(location.pathKey, items)
-                    DirectoryListResult(items, truncated = false)
-                }
-                is BrowseLocation.UpnpFolder -> {
-                    val bounded = upnpClient.browseBounded(location, deadlineMs, clockMs)
-                    if (!bounded.truncated) {
-                        directoryCache.putFolder(location.pathKey, bounded.items)
-                    }
-                    DirectoryListResult(bounded.items, truncated = bounded.truncated)
-                }
-                else -> null
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Log.w(TAG, "Recursive search scan failed for ${location.pathKey}: ${t.javaClass.simpleName}: ${t.message}")
-            null
-        }
-    }
-
-    companion object {
-        private const val TAG = "DirectoryItemsSource"
-    }
-}
+typealias DefaultDirectoryItemsSource = DefaultFolderListingSource
 
 data class SearchableEntry(
     val item: BrowseItem,
@@ -113,15 +59,15 @@ class DirectorySearchEngine(
 
         val queue = ArrayDeque<QueueNode>()
         val visited = HashSet<String>()
-        visitKeyOf(rootLocation)?.let { visited += it }
+        rootLocation.visitKey()?.let { visited += it }
 
         var truncated = false
         for (item in rootItems) {
-            val childLoc = countableChildOf(item) ?: continue
+            val childLoc = item.countableFolderLocation() ?: continue
             if (maxDepth <= 1) {
                 truncated = true
             } else {
-                val vk = visitKeyOf(childLoc)
+                val vk = childLoc.visitKey()
                 if (vk == null || visited.add(vk)) {
                     queue.addLast(
                         QueueNode(
@@ -170,11 +116,11 @@ class DirectorySearchEngine(
                     relativePath = node.relativePath,
                     ancestorPath = node.ancestorPath,
                 )
-                val nextLoc = countableChildOf(childItem) ?: continue
+                val nextLoc = childItem.countableFolderLocation() ?: continue
                 if (node.depth + 1 >= maxDepth) {
                     truncated = true
                 } else {
-                    val vk = visitKeyOf(nextLoc)
+                    val vk = nextLoc.visitKey()
                     if (vk == null || visited.add(vk)) {
                         val nextRel = "${node.relativePath} / ${childItem.name}"
                         queue.addLast(
@@ -195,29 +141,16 @@ class DirectorySearchEngine(
         emit(RecursiveScanSnapshot(collected.toList(), inProgress = false, truncated = truncated))
     }.flowOn(ioDispatcher)
 
-    private fun countableChildOf(item: BrowseItem): BrowseLocation? {
-        if (item.kind != ItemKind.FOLDER) return null
-        val loc = item.childLocation
-        return if (loc is BrowseLocation.SmbFolder ||
-            loc is BrowseLocation.UpnpFolder ||
-            loc is BrowseLocation.LocalFolder
-        ) loc else null
-    }
-
-    private fun visitKeyOf(loc: BrowseLocation): String? = when (loc) {
-        is BrowseLocation.UpnpFolder -> "upnp:${loc.server.id}:${loc.objectId}"
-        is BrowseLocation.SmbFolder -> loc.pathKey
-        is BrowseLocation.LocalFolder -> loc.pathKey
-        else -> null
-    }
-
     companion object {
+        private const val RELATIVE_PATH_MATCH_PENALTY = 30
+
         fun filterAndRank(entries: List<SearchableEntry>, query: String): List<SearchableEntry> {
             if (query.isBlank()) return entries
             return entries.mapNotNull { entry ->
                 val nameScore = FuzzyMatcher.score(query, entry.item.name)
                 val effectiveScore = nameScore ?: if (entry.relativePath.isNotEmpty()) {
-                    FuzzyMatcher.score(query, "${entry.relativePath}/${entry.item.name}")?.minus(30)
+                    FuzzyMatcher.score(query, "${entry.relativePath}/${entry.item.name}")
+                        ?.minus(RELATIVE_PATH_MATCH_PENALTY)
                 } else {
                     null
                 }

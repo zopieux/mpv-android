@@ -11,8 +11,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -27,7 +25,7 @@ class VideoPreviewLoader(
     private val isHigherPriorityIdle: () -> Boolean,
     private val awaitHigherPriorityIdle: suspend (Long) -> Unit,
     private val isFocusedPriorityIdle: () -> Boolean = isHigherPriorityIdle,
-    private val awaitFocusedPriorityIdle: suspend (Long) -> Unit = awaitHigherPriorityIdle,
+    awaitFocusedPriorityIdle: suspend (Long) -> Unit = awaitHigherPriorityIdle,
     private val settleMs: Long = DEFAULT_SETTLE_MS,
     private val focusPreemptDelayMs: Long = DEFAULT_FOCUS_PREEMPT_DELAY_MS,
     workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -40,7 +38,9 @@ class VideoPreviewLoader(
     )
 
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
-    private val folderLoadActive = MutableStateFlow(false)
+    private val folderLoadIdle = IdleTracker(initiallyIdle = true)
+    private val focusedPriorityGate = PriorityGate.fromTracker(folderLoadIdle) +
+        PriorityGate.of(isFocusedPriorityIdle, awaitFocusedPriorityIdle)
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
 
     private val queueLock = Any()
@@ -52,7 +52,7 @@ class VideoPreviewLoader(
     private var preemptJob: Job? = null
 
     fun setFolderLoadActive(active: Boolean) {
-        folderLoadActive.value = active
+        folderLoadIdle.isIdle = !active
     }
 
     fun addListener(listener: (itemId: String) -> Unit) {
@@ -229,20 +229,19 @@ class VideoPreviewLoader(
     }
 
     private suspend fun awaitPriorityIdle(forFocusedItem: Boolean) {
+        if (forFocusedItem) {
+            focusedPriorityGate.awaitOpen(settleMs)
+            return
+        }
         while (true) {
-            folderLoadActive.first { !it }
-            if (forFocusedItem) {
-                awaitFocusedPriorityIdle(settleMs)
-                if (!folderLoadActive.value && isFocusedPriorityIdle()) return
-            } else {
-                awaitHigherPriorityIdle(settleMs)
-                val becameFocused = synchronized(queueLock) {
-                    val head = pendingQueue.firstOrNull()
-                    head != null && head.itemId == focusedItemId
-                }
-                if (!folderLoadActive.value && (isHigherPriorityIdle() || (becameFocused && isFocusedPriorityIdle()))) {
-                    return
-                }
+            folderLoadIdle.awaitIdle(settleMs = 0L)
+            awaitHigherPriorityIdle(settleMs)
+            val becameFocused = synchronized(queueLock) {
+                val head = pendingQueue.firstOrNull()
+                head != null && head.itemId == focusedItemId
+            }
+            if (folderLoadIdle.isIdle && (isHigherPriorityIdle() || (becameFocused && isFocusedPriorityIdle()))) {
+                return
             }
         }
     }

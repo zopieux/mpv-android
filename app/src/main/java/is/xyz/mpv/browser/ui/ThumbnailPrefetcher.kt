@@ -11,8 +11,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,8 +19,8 @@ import kotlin.coroutines.coroutineContext
 class ThumbnailPrefetcher(
     private val prefetchItem: suspend (ThumbnailRef?, ThumbnailRef.VideoFrame?, AtomicBoolean) -> Boolean,
     private val isAlreadyCachedOrDone: (ThumbnailRef?, ThumbnailRef.VideoFrame?) -> Boolean,
-    private val isHigherPriorityIdle: () -> Boolean,
-    private val awaitHigherPriorityIdle: suspend (Long) -> Unit,
+    isHigherPriorityIdle: () -> Boolean,
+    awaitHigherPriorityIdle: suspend (Long) -> Unit,
     private val settleMs: Long = DEFAULT_SETTLE_MS,
     workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -32,8 +30,10 @@ class ThumbnailPrefetcher(
     )
 
     private val scope = CoroutineScope(SupervisorJob() + workerDispatcher)
-    private val folderLoadActive = MutableStateFlow(false)
-    private val busyState = MutableStateFlow(false)
+    private val folderLoadIdle = IdleTracker(initiallyIdle = true)
+    private val idleTracker = IdleTracker(initiallyIdle = true)
+    private val higherPriorityGate = PriorityGate.fromTracker(folderLoadIdle) +
+        PriorityGate.of(isHigherPriorityIdle, awaitHigherPriorityIdle)
 
     private val queueLock = Any()
     private val pendingQueue = ArrayDeque<QueuedThumb>()
@@ -41,19 +41,13 @@ class ThumbnailPrefetcher(
     private var workerJob: Job? = null
 
     val isIdle: Boolean
-        get() = !busyState.value
+        get() = idleTracker.isIdle
 
-    suspend fun awaitIdle(settleMs: Long = 200L) {
-        while (true) {
-            busyState.first { !it }
-            if (settleMs <= 0L) return
-            delay(settleMs)
-            if (!busyState.value) return
-        }
-    }
+    suspend fun awaitIdle(settleMs: Long = IdleTracker.DEFAULT_SETTLE_MS) =
+        idleTracker.awaitIdle(settleMs)
 
     fun setFolderLoadActive(active: Boolean) {
-        folderLoadActive.value = active
+        folderLoadIdle.isIdle = !active
     }
 
     fun setFolderItems(items: List<BrowseItem>) {
@@ -94,7 +88,7 @@ class ThumbnailPrefetcher(
     }
 
     private fun updateBusyLocked() {
-        busyState.value = pendingQueue.isNotEmpty() || currentCancelFlag != null || workerJob?.isActive == true
+        idleTracker.isIdle = !(pendingQueue.isNotEmpty() || currentCancelFlag != null || workerJob?.isActive == true)
     }
 
     private suspend fun runWorkerLoop() {
@@ -103,7 +97,7 @@ class ThumbnailPrefetcher(
                 delay(settleMs)
             }
             while (currentCoroutineContext().isActive) {
-                awaitPriorityIdle()
+                higherPriorityGate.awaitOpen(settleMs)
                 currentCoroutineContext().ensureActive()
 
                 val next = synchronized(queueLock) {
@@ -148,16 +142,6 @@ class ThumbnailPrefetcher(
                     workerJob = null
                 }
                 updateBusyLocked()
-            }
-        }
-    }
-
-    private suspend fun awaitPriorityIdle() {
-        while (true) {
-            folderLoadActive.first { !it }
-            awaitHigherPriorityIdle(settleMs)
-            if (!folderLoadActive.value && isHigherPriorityIdle()) {
-                return
             }
         }
     }

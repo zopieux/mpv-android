@@ -42,7 +42,9 @@ class SmbHttpProxy(
         val bytesServed: AtomicLong = AtomicLong(0L),
     )
 
-    private val entries = object : LinkedHashMap<String, RegisteredEntry>(64, 0.75f, true) {
+    private enum class CrLfState { NONE, CR1, LF1, CR2 }
+
+    private val entries = object : LinkedHashMap<String, RegisteredEntry>(INITIAL_LRU_CAPACITY, LRU_LOAD_FACTOR, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RegisteredEntry>?): Boolean =
             size > MAX_ENTRIES
     }
@@ -106,7 +108,7 @@ class SmbHttpProxy(
     private fun buildStreamUrl(listenPort: Int, token: String, path: String): String {
         val fileName = path.substringAfterLast('/')
         val encodedName = URLEncoder.encode(fileName, StandardCharsets.UTF_8.name()).replace("+", "%20")
-        return "http://127.0.0.1:$listenPort/smb/$token/$encodedName"
+        return "http://$LOOPBACK_HOST:$listenPort/smb/$token/$encodedName"
     }
 
     private fun ensureStarted(): Int {
@@ -114,7 +116,7 @@ class SmbHttpProxy(
         synchronized(lock) {
             serverSocket?.let { if (!it.isClosed) return it.localPort }
             check(!closed) { "SmbHttpProxy already closed" }
-            val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+            val ss = ServerSocket(0, SERVER_ACCEPT_BACKLOG, InetAddress.getByName(LOOPBACK_HOST))
             serverSocket = ss
             val acceptThread = Thread({ acceptLoop(ss) }, "smb-proxy-accept").apply { isDaemon = true }
             acceptThread.start()
@@ -131,7 +133,7 @@ class SmbHttpProxy(
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 30000
+            sock.soTimeout = CLIENT_SO_TIMEOUT_MS
             val input = BufferedInputStream(sock.getInputStream())
             val out = sock.getOutputStream()
 
@@ -231,18 +233,18 @@ class SmbHttpProxy(
 
     private fun readHttpHeaders(input: BufferedInputStream): String? {
         val baos = ByteArrayOutputStream()
-        var state = 0
-        while (baos.size() < 16384) {
+        var state = CrLfState.NONE
+        while (baos.size() < MAX_HTTP_HEADER_BYTES) {
             val b = input.read()
             if (b < 0) return null
             baos.write(b)
             state = when {
-                state == 0 && b == '\r'.code -> 1
-                state == 1 && b == '\n'.code -> 2
-                state == 2 && b == '\r'.code -> 3
-                state == 3 && b == '\n'.code -> return baos.toString(Charsets.UTF_8.name())
-                b == '\r'.code -> 1
-                else -> 0
+                state == CrLfState.NONE && b == '\r'.code -> CrLfState.CR1
+                state == CrLfState.CR1 && b == '\n'.code -> CrLfState.LF1
+                state == CrLfState.LF1 && b == '\r'.code -> CrLfState.CR2
+                state == CrLfState.CR2 && b == '\n'.code -> return baos.toString(Charsets.UTF_8.name())
+                b == '\r'.code -> CrLfState.CR1
+                else -> CrLfState.NONE
             }
         }
         return null
@@ -264,7 +266,13 @@ class SmbHttpProxy(
     }
 
     companion object {
+        private const val LOOPBACK_HOST = "127.0.0.1"
+        private const val INITIAL_LRU_CAPACITY = 64
+        private const val LRU_LOAD_FACTOR = 0.75f
         private const val MAX_ENTRIES = 64
+        private const val SERVER_ACCEPT_BACKLOG = 32
+        private const val CLIENT_SO_TIMEOUT_MS = 30_000
+        private const val MAX_HTTP_HEADER_BYTES = 16 * 1024
         private const val STREAM_BUFFER_SIZE = 131072
         private const val MAX_TEMP_STREAM_BYTES = 16L * 1024L * 1024L
 

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import `is`.xyz.mpv.MPVLib
 import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.browser.model.RemoteServer
+import `is`.xyz.mpv.browser.model.ThumbnailRef
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
 import kotlinx.coroutines.Dispatchers
@@ -46,8 +47,8 @@ interface VideoThumbnailGenerator {
 class FfmpegVideoThumbnailGenerator(
     private val smbHttpProxy: SmbHttpProxy,
     private val credsProvider: (RemoteServer) -> SmbCredentials?,
-    private val seekFraction: Float = 0.10f,
-    private val jpegQuality: Int = 82,
+    private val seekFraction: Float = ThumbnailRef.VideoFrame.DEFAULT_SEEK_FRACTION,
+    private val jpegQuality: Int = DEFAULT_JPEG_QUALITY,
 ) : VideoThumbnailGenerator {
     override suspend fun generateJpeg(
         target: PlaybackTarget,
@@ -86,18 +87,15 @@ class FfmpegVideoThumbnailGenerator(
         try {
             val payload = MPVLib.extractVideoThumbnail(url, maxWidth, maxHeight, seekFraction, cancelFlag)
                 ?: return@withContext null
-            if (payload.size < 3 || cancelFlag.get()) return@withContext null
+            if (payload.size < MIN_PAYLOAD_INTS || cancelFlag.get()) return@withContext null
 
             val w = payload[0]
             val h = payload[1]
-            if (w <= 0 || h <= 0 || payload.size < 2 + w * h) return@withContext null
-            val durationSec = if (payload.size >= 3 + w * h && payload[2 + w * h] > 0) {
-                payload[2 + w * h]
-            } else {
-                null
-            }
+            val pixelEnd = PAYLOAD_PIXEL_OFFSET + w * h
+            if (w <= 0 || h <= 0 || payload.size < pixelEnd) return@withContext null
+            val durationSec = if (payload.size > pixelEnd && payload[pixelEnd] > 0) payload[pixelEnd] else null
 
-            val bmp = Bitmap.createBitmap(payload, 2, w, w, h, Bitmap.Config.ARGB_8888)
+            val bmp = Bitmap.createBitmap(payload, PAYLOAD_PIXEL_OFFSET, w, w, h, Bitmap.Config.ARGB_8888)
             try {
                 val out = ByteArrayOutputStream()
                 if (!bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) {
@@ -110,5 +108,11 @@ class FfmpegVideoThumbnailGenerator(
         } finally {
             tempStream?.close()
         }
+    }
+
+    companion object {
+        private const val DEFAULT_JPEG_QUALITY = 82
+        private const val PAYLOAD_PIXEL_OFFSET = 2
+        private const val MIN_PAYLOAD_INTS = 3
     }
 }
