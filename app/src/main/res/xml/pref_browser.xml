@@ -27,4 +27,10 @@
         app:summary="@string/pref_browser_smb_creds_summary"
         app:title="@string/pref_browser_smb_creds_title" />
 
+    <Preference
+        app:fragment="is.xyz.mpv.browser.prefs.SavedVideoRotationsPreference"
+        app:iconSpaceReserved="false"
+        app:summary="@string/pref_browser_saved_rotations_summary"
+        app:title="@string/pref_browser_saved_rotations_title" />
+
 </PreferenceScreen>

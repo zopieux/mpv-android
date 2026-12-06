@@ -354,6 +354,16 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
         playbackSpeed = speeds[if (index == -1) 0 else index]
     }
 
+    fun setVideoRotate(rotation: VideoRotation) {
+        MPVLib.setPropertyString("video-rotate", rotation.mpvDegrees.toString())
+    }
+
+    fun cycleVideoRotate(): VideoRotation {
+        val next = VideoRotation.nextFromMpvProperty(MPVLib.getPropertyString("video-rotate"))
+        setVideoRotate(next)
+        return next
+    }
+
     fun getRepeat(): Int {
         return when (MPVLib.getPropertyString("loop-playlist") +
                 MPVLib.getPropertyString("loop-file")) {

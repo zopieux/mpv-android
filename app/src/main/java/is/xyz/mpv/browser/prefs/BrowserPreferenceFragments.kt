@@ -29,7 +29,20 @@ class BrowserPreference : PreferenceFragmentCompat() {
     }
 }
 
-class SavedSortPreference : PreferenceFragmentCompat() {
+abstract class ForgettableEntriesPreference : PreferenceFragmentCompat() {
+    protected data class EntryRow(
+        val key: String,
+        val title: String,
+        val summary: String,
+    )
+
+    @get:StringRes
+    protected abstract val emptyTitleRes: Int
+
+    protected abstract fun loadRows(): List<EntryRow>
+    protected abstract fun onForgetOne(key: String)
+    protected abstract fun onForgetAll()
+
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         BrowserServices.init(requireContext())
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
@@ -40,17 +53,17 @@ class SavedSortPreference : PreferenceFragmentCompat() {
         rebuildList()
     }
 
-    private fun rebuildList() {
+    protected fun rebuildList() {
         val ctx = requireContext()
         val screen = preferenceScreen
         screen.removeAll()
-        val entries = BrowserServices.folderSortStore.listEntries()
-        if (entries.isEmpty()) {
+        val rows = loadRows()
+        if (rows.isEmpty()) {
             screen.addPreference(
                 Preference(ctx).apply {
                     isIconSpaceReserved = false
                     isSelectable = false
-                    setTitle(R.string.pref_browser_empty_sorts)
+                    setTitle(emptyTitleRes)
                 },
             )
             return
@@ -62,7 +75,7 @@ class SavedSortPreference : PreferenceFragmentCompat() {
                 setTitle(R.string.pref_browser_forget_all)
                 setOnPreferenceClickListener {
                     confirmAction(R.string.pref_browser_forget_all, getString(R.string.pref_browser_forget_all_confirm_msg)) {
-                        BrowserServices.folderSortStore.forgetAll()
+                        onForgetAll()
                         rebuildList()
                     }
                     true
@@ -70,18 +83,18 @@ class SavedSortPreference : PreferenceFragmentCompat() {
             },
         )
 
-        for (entry in entries) {
+        for (row in rows) {
             screen.addPreference(
                 Preference(ctx).apply {
                     isIconSpaceReserved = false
-                    title = entry.displayPath
-                    summary = getString(entry.spec.labelRes)
+                    title = row.title
+                    summary = row.summary
                     setOnPreferenceClickListener {
                         confirmAction(
                             R.string.pref_browser_forget_confirm_title,
-                            getString(R.string.pref_browser_forget_confirm_msg, entry.displayPath),
+                            getString(R.string.pref_browser_forget_confirm_msg, row.title),
                         ) {
-                            BrowserServices.folderSortStore.forget(entry.pathKey)
+                            onForgetOne(row.key)
                             rebuildList()
                         }
                         true
@@ -89,6 +102,40 @@ class SavedSortPreference : PreferenceFragmentCompat() {
                 },
             )
         }
+    }
+}
+
+class SavedSortPreference : ForgettableEntriesPreference() {
+    override val emptyTitleRes: Int get() = R.string.pref_browser_empty_sorts
+
+    override fun loadRows(): List<EntryRow> =
+        BrowserServices.folderSortStore.listEntries().map { entry ->
+            EntryRow(entry.pathKey, entry.displayPath, getString(entry.spec.labelRes))
+        }
+
+    override fun onForgetOne(key: String) {
+        BrowserServices.folderSortStore.forget(key)
+    }
+
+    override fun onForgetAll() {
+        BrowserServices.folderSortStore.forgetAll()
+    }
+}
+
+class SavedVideoRotationsPreference : ForgettableEntriesPreference() {
+    override val emptyTitleRes: Int get() = R.string.pref_browser_empty_rotations
+
+    override fun loadRows(): List<EntryRow> =
+        BrowserServices.videoRotationStore.listEntries().map { entry ->
+            EntryRow(entry.pathKey, entry.displayPath, getString(entry.rotation.labelRes))
+        }
+
+    override fun onForgetOne(key: String) {
+        BrowserServices.videoRotationStore.forget(key)
+    }
+
+    override fun onForgetAll() {
+        BrowserServices.videoRotationStore.forgetAll()
     }
 }
 
@@ -105,55 +152,17 @@ private fun PreferenceFragmentCompat.confirmAction(
         .show()
 }
 
-class SavedSmbCredentialsPreference : PreferenceFragmentCompat() {
-    override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-        BrowserServices.init(requireContext())
-        preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
-    }
+class SavedSmbCredentialsPreference : ForgettableEntriesPreference() {
+    override val emptyTitleRes: Int get() = R.string.pref_browser_empty_creds
 
-    override fun onResume() {
-        super.onResume()
-        rebuildList()
-    }
-
-    private fun invalidateSmbAndRebuild() {
+    private fun invalidateSmb() {
         BrowserServices.smbClient.invalidateAllSessions()
         BrowserServices.directoryCache.clearAll()
         BrowserServices.folderCountLoader.invalidateRelated(BrowseLocation.Root.pathKey)
-        rebuildList()
     }
 
-    private fun rebuildList() {
-        val ctx = requireContext()
-        val screen = preferenceScreen
-        screen.removeAll()
-        val entries = BrowserServices.smbCredentialStore.listEntries()
-        if (entries.isEmpty()) {
-            screen.addPreference(
-                Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    isSelectable = false
-                    setTitle(R.string.pref_browser_empty_creds)
-                },
-            )
-            return
-        }
-
-        screen.addPreference(
-            Preference(ctx).apply {
-                isIconSpaceReserved = false
-                setTitle(R.string.pref_browser_forget_all)
-                setOnPreferenceClickListener {
-                    confirmAction(R.string.pref_browser_forget_all, getString(R.string.pref_browser_forget_all_confirm_msg)) {
-                        BrowserServices.smbCredentialStore.forgetAll()
-                        invalidateSmbAndRebuild()
-                    }
-                    true
-                }
-            },
-        )
-
-        for (entry in entries) {
+    override fun loadRows(): List<EntryRow> =
+        BrowserServices.smbCredentialStore.listEntries().map { entry ->
             val userSummary = if (entry.isGuest) {
                 getString(R.string.smb_auth_guest)
             } else if (entry.domain.isNotEmpty()) {
@@ -161,23 +170,16 @@ class SavedSmbCredentialsPreference : PreferenceFragmentCompat() {
             } else {
                 entry.username
             }
-            screen.addPreference(
-                Preference(ctx).apply {
-                    isIconSpaceReserved = false
-                    title = entry.displayName
-                    summary = userSummary
-                    setOnPreferenceClickListener {
-                        confirmAction(
-                            R.string.pref_browser_forget_confirm_title,
-                            getString(R.string.pref_browser_forget_confirm_msg, entry.displayName),
-                        ) {
-                            BrowserServices.smbCredentialStore.forget(entry.serverKey)
-                            invalidateSmbAndRebuild()
-                        }
-                        true
-                    }
-                },
-            )
+            EntryRow(entry.serverKey, entry.displayName, userSummary)
         }
+
+    override fun onForgetOne(key: String) {
+        BrowserServices.smbCredentialStore.forget(key)
+        invalidateSmb()
+    }
+
+    override fun onForgetAll() {
+        BrowserServices.smbCredentialStore.forgetAll()
+        invalidateSmb()
     }
 }

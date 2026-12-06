@@ -4,6 +4,7 @@ import android.content.Context
 import `is`.xyz.mpv.browser.cache.BrowserMetadataDatabase
 import `is`.xyz.mpv.browser.cache.DirectoryCache
 import `is`.xyz.mpv.browser.cache.SqliteKeyValueStore
+import `is`.xyz.mpv.browser.cache.UserDataDatabase
 import `is`.xyz.mpv.browser.cache.VideoDurationCache
 import `is`.xyz.mpv.browser.discovery.AndroidMdnsDiscoverer
 import `is`.xyz.mpv.browser.discovery.LanDiscoveryManager
@@ -17,6 +18,7 @@ import `is`.xyz.mpv.browser.prefs.FavoritesStore
 import `is`.xyz.mpv.browser.prefs.FolderSortStore
 import `is`.xyz.mpv.browser.prefs.SharedPreferencesKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentialStore
+import `is`.xyz.mpv.browser.prefs.VideoRotationStore
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
 import `is`.xyz.mpv.browser.ui.BrowserWorkCoordinator
@@ -48,6 +50,8 @@ object BrowserServices {
     lateinit var browserPrefs: BrowserPrefs
         private set
     lateinit var favoritesStore: FavoritesStore
+        private set
+    lateinit var videoRotationStore: VideoRotationStore
         private set
     lateinit var upnpClient: UpnpClient
         private set
@@ -112,6 +116,8 @@ object BrowserServices {
             thumbnailFetcher = ThumbnailFetcher(smbClient) { server ->
                 smbCredentialStore.get(server)
             }
+            val userDataDb = UserDataDatabase(appCtx)
+            videoRotationStore = VideoRotationStore(SqliteKeyValueStore(userDataDb, "video_rotations"))
             val metadataDb = BrowserMetadataDatabase(appCtx)
             val durationStore = SqliteKeyValueStore(metadataDb, "video_durations")
             val failureStore = SqliteKeyValueStore(metadataDb, "thumb_failures")

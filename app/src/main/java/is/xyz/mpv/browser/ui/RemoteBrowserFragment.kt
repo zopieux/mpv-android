@@ -37,6 +37,7 @@ import `is`.xyz.mpv.browser.prefs.BrowserUiModeResolver
 import `is`.xyz.mpv.browser.prefs.FavoritesStore
 import `is`.xyz.mpv.browser.prefs.LayoutMode
 import `is`.xyz.mpv.browser.prefs.SmbCredentials
+import `is`.xyz.mpv.browser.prefs.VideoRotationStore
 import `is`.xyz.mpv.browser.smb.SmbAuthException
 import `is`.xyz.mpv.databinding.DialogSmbAuthBinding
 import `is`.xyz.mpv.databinding.FragmentRemoteBrowserBinding
@@ -529,6 +530,9 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
                 }
                 val startMs = (startPosSec * 1000.0).toInt().coerceAtLeast(0)
                 if (startMs > 0) intent.putExtra("position", startMs)
+                val rotationIdentity = VideoRotationStore.fromSyncMediaSource(source)
+                intent.putExtra(VideoRotationStore.EXTRA_MEDIA_KEY, rotationIdentity.key)
+                intent.putExtra(VideoRotationStore.EXTRA_MEDIA_DISPLAY_PATH, rotationIdentity.displayPath)
                 intent.putExtra(SyncPlayCoordinator.EXTRA_JOINED_SESSION_ID, session.sessionId)
                 playerLauncher.launch(intent)
             } catch (ce: CancellationException) {
@@ -564,6 +568,12 @@ class RemoteBrowserFragment : Fragment(), BrowserChromeHost {
                     SyncMediaSource.Smb(target.server, target.share, target.path, target.sizeBytes, target.title, target.subtitlePaths, creds)
             }
         }
+        val rotationIdentity = VideoRotationStore.fromPlaybackTarget(
+            target,
+            if (currentLocation() is BrowseLocation.Root) null else currentDisplayPath(),
+        )
+        intent.putExtra(VideoRotationStore.EXTRA_MEDIA_KEY, rotationIdentity.key)
+        intent.putExtra(VideoRotationStore.EXTRA_MEDIA_DISPLAY_PATH, rotationIdentity.displayPath)
         syncSource?.let { intent.putExtra(SyncPlayCoordinator.EXTRA_MEDIA_SOURCE, SyncWireCodec.encodeMediaSource(it)) }
         playerLauncher.launch(intent)
     }
