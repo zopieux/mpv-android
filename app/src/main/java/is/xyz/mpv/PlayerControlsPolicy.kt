@@ -1,6 +1,7 @@
 package `is`.xyz.mpv
 
 import androidx.annotation.StringRes
+import kotlin.math.abs
 
 enum class BackPressAction {
     SHOW_UNLOCK,
@@ -69,5 +70,43 @@ enum class VideoRotation(
                 else -> NORMAL
             }
         }
+    }
+}
+
+enum class VideoFitMode(
+    val panscan: Double,
+    val align: Double,
+    @get:StringRes val labelRes: Int,
+) {
+    NORMAL(0.0, 0.0, R.string.fit_mode_normal),
+    COVER_START(1.0, -1.0, R.string.fit_mode_cover_start),
+    COVER_CENTER(1.0, 0.0, R.string.fit_mode_cover_center),
+    COVER_END(1.0, 1.0, R.string.fit_mode_cover_end),
+    ;
+
+    fun next(): VideoFitMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        private const val PANSCAN_ACTIVE_THRESHOLD = 0.5
+        private const val ALIGN_EDGE_THRESHOLD = 0.5
+
+        fun fromMpvProperties(panscan: Double?, alignX: Double?, alignY: Double?): VideoFitMode {
+            if ((panscan ?: 0.0) < PANSCAN_ACTIVE_THRESHOLD) return NORMAL
+            // Non-overflowing axis has zero slack in mpv, so the non-zero align axis identifies gravity.
+            val align = alignX?.takeIf { abs(it) >= ALIGN_EDGE_THRESHOLD }
+                ?: alignY?.takeIf { abs(it) >= ALIGN_EDGE_THRESHOLD }
+                ?: 0.0
+            return when {
+                align <= -ALIGN_EDGE_THRESHOLD -> COVER_START
+                align >= ALIGN_EDGE_THRESHOLD -> COVER_END
+                else -> COVER_CENTER
+            }
+        }
+
+        fun nextFromMpvProperties(panscan: Double?, alignX: Double?, alignY: Double?): VideoFitMode =
+            fromMpvProperties(panscan, alignX, alignY).next()
     }
 }

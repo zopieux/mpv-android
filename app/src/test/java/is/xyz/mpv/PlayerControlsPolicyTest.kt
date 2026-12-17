@@ -91,4 +91,21 @@ class PlayerControlsPolicyTest {
         assertEquals(VideoRotation.NORMAL, VideoRotation.nextFromMpvProperty("-90"))
         assertEquals(VideoRotation.NORMAL, VideoRotation.nextFromMpvProperty("180"))
     }
+
+    @Test
+    fun videoFitModeCyclesGravityAndResolvesFromMpvProperties() {
+        assertEquals(VideoFitMode.NORMAL, VideoFitMode.fromMpvProperties(null, null, null))
+        assertEquals(VideoFitMode.NORMAL, VideoFitMode.fromMpvProperties(0.2, -1.0, 1.0))
+
+        assertEquals(VideoFitMode.COVER_START, VideoFitMode.nextFromMpvProperties(0.0, 0.0, 0.0))
+        assertEquals(VideoFitMode.COVER_CENTER, VideoFitMode.nextFromMpvProperties(1.0, -1.0, -1.0))
+        assertEquals(VideoFitMode.COVER_END, VideoFitMode.nextFromMpvProperties(1.0, 0.0, 0.0))
+        assertEquals(VideoFitMode.NORMAL, VideoFitMode.nextFromMpvProperties(1.0, 1.0, 1.0))
+
+        assertEquals(VideoFitMode.COVER_START, VideoFitMode.fromMpvProperties(1.0, -1.0, 0.0))
+        assertEquals(VideoFitMode.COVER_START, VideoFitMode.fromMpvProperties(1.0, 0.0, -1.0))
+        assertEquals(VideoFitMode.COVER_END, VideoFitMode.fromMpvProperties(1.0, 1.0, 0.0))
+        assertEquals(VideoFitMode.COVER_END, VideoFitMode.fromMpvProperties(1.0, 0.0, 1.0))
+        assertEquals(VideoFitMode.COVER_CENTER, VideoFitMode.fromMpvProperties(1.0, 0.0, 0.0))
+    }
 }

@@ -358,11 +358,20 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
         MPVLib.setPropertyString("video-rotate", rotation.mpvDegrees.toString())
     }
 
-    fun cycleVideoRotate(): VideoRotation {
-        val next = VideoRotation.nextFromMpvProperty(MPVLib.getPropertyString("video-rotate"))
-        setVideoRotate(next)
-        return next
+    fun nextVideoRotate(): VideoRotation =
+        VideoRotation.nextFromMpvProperty(MPVLib.getPropertyString("video-rotate"))
+
+    fun setVideoFitMode(mode: VideoFitMode) {
+        MPVLib.setPropertyDouble("panscan", mode.panscan)
+        MPVLib.setPropertyDouble("video-align-x", mode.align)
+        MPVLib.setPropertyDouble("video-align-y", mode.align)
     }
+
+    fun nextVideoFitMode(): VideoFitMode = VideoFitMode.nextFromMpvProperties(
+        MPVLib.getPropertyDouble("panscan"),
+        MPVLib.getPropertyDouble("video-align-x"),
+        MPVLib.getPropertyDouble("video-align-y"),
+    )
 
     fun getRepeat(): Int {
         return when (MPVLib.getPropertyString("loop-playlist") +

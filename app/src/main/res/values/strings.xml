@@ -61,6 +61,10 @@
     <string name="rotate_video_normal">Rotation: Normal</string>
     <string name="rotate_video_90">Rotation: 90°</string>
     <string name="rotate_video_neg90">Rotation: -90°</string>
+    <string name="fit_mode_normal">Fit: Normal</string>
+    <string name="fit_mode_cover_start">Fit: Cover (start)</string>
+    <string name="fit_mode_cover_center">Fit: Cover (center)</string>
+    <string name="fit_mode_cover_end">Fit: Cover (end)</string>
     <string name="open_external_audio">Open external audio…</string>
     <string name="open_external_sub">Open external subtitle…</string>
     <string name="advanced_menu">Advanced…</string>

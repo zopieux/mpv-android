@@ -195,6 +195,15 @@
                         app:tint="@color/tint_normal" />
 
                     <ImageButton
+                        android:id="@+id/cycleFitBtn"
+                        style="?buttonBarButtonStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:contentDescription="@string/aspect_ratio"
+                        app:srcCompat="@drawable/ic_aspect_ratio_24dp"
+                        app:tint="@color/tint_normal" />
+
+                    <ImageButton
                         android:id="@+id/lockBtn"
                         style="?buttonBarButtonStyle"
                         android:layout_width="wrap_content"

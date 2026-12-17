@@ -216,6 +216,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             cycleDecoderBtn.setOnClickListener { player.cycleHwdec() }
             cycleSpeedBtn.setOnClickListener { cycleSpeed() }
             cycleRotateBtn.setOnClickListener { cycleVideoRotate() }
+            cycleFitBtn.setOnClickListener { cycleVideoFit() }
             lockBtn.setOnClickListener { lockUI() }
             pipBtn.setOnClickListener { goIntoPiP() }
             menuBtn.setOnClickListener { openTopMenu() }
@@ -232,6 +233,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             prevBtn.setOnLongClickListener { openPlaylistMenu(pauseForDialog()); true }
             nextBtn.setOnLongClickListener { openPlaylistMenu(pauseForDialog()); true }
             cycleDecoderBtn.setOnLongClickListener { pickDecoder(); true }
+            cycleRotateBtn.setOnLongClickListener { resetVideoRotate(); true }
+            cycleFitBtn.setOnLongClickListener { resetVideoFit(); true }
 
             playbackSeekbar.setOnSeekBarChangeListener(seekBarChangeListener)
         }
@@ -1426,11 +1429,24 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         }
     }
 
-    private fun cycleVideoRotate() {
-        val next = player.cycleVideoRotate()
-        currentRotationIdentity?.let { BrowserServices.videoRotationStore.set(it.key, it.displayPath, next) }
-        showToast(getString(next.labelRes), cancel = true)
+    private fun applyVideoRotateChoice(rotation: VideoRotation) {
+        player.setVideoRotate(rotation)
+        currentRotationIdentity?.let { BrowserServices.videoRotationStore.set(it.key, it.displayPath, rotation) }
+        showToast(getString(rotation.labelRes), cancel = true)
     }
+
+    private fun cycleVideoRotate() = applyVideoRotateChoice(player.nextVideoRotate())
+
+    private fun resetVideoRotate() = applyVideoRotateChoice(VideoRotation.NORMAL)
+
+    private fun applyVideoFitChoice(mode: VideoFitMode) {
+        player.setVideoFitMode(mode)
+        showToast(getString(mode.labelRes), cancel = true)
+    }
+
+    private fun cycleVideoFit() = applyVideoFitChoice(player.nextVideoFitMode())
+
+    private fun resetVideoFit() = applyVideoFitChoice(VideoFitMode.NORMAL)
 
     private fun lockUI() {
         lockedUI = true
@@ -1607,23 +1623,6 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
                 MenuItem(R.id.statsBtn) {
                     MPVLib.command(arrayOf("script-binding", "stats/display-stats-toggle")); true
                 },
-                MenuItem(R.id.aspectBtn) {
-                    val ratios = resources.getStringArray(R.array.aspect_ratios)
-                    with (AlertDialog.Builder(this)) {
-                        setItems(R.array.aspect_ratio_names) { dialog, item ->
-                            if (ratios[item] == "panscan") {
-                                MPVLib.setPropertyString("video-aspect-override", "-1")
-                                MPVLib.setPropertyDouble("panscan", 1.0)
-                            } else {
-                                MPVLib.setPropertyString("video-aspect-override", ratios[item])
-                                MPVLib.setPropertyDouble("panscan", 0.0)
-                            }
-                            dialog.dismiss()
-                        }
-                        setOnDismissListener { restoreState() }
-                        create().show()
-                    }; false
-                },
         )
 
         val statsButtons = arrayOf(R.id.statsBtn1, R.id.statsBtn2, R.id.statsBtn3)
@@ -1673,7 +1672,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         })
 
         if (player.vid == -1)
-            hiddenButtons.addAll(arrayOf(R.id.rowVideo1, R.id.rowVideo2, R.id.aspectBtn))
+            hiddenButtons.addAll(arrayOf(R.id.rowVideo1, R.id.rowVideo2))
         if (player.aid == -1 || player.vid == -1)
             hiddenButtons.add(R.id.audioDelayBtn)
         if (player.sid == -1 && player.secondarySid == -1)
@@ -1736,7 +1735,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         val audioButtons = (listOf(R.id.prevBtn, R.id.cycleAudioBtn, R.id.playBtn,
                 R.id.cycleSpeedBtn, R.id.nextBtn) + trailingButtons).toTypedArray()
         val videoButtons = (listOf(R.id.cycleAudioBtn, R.id.cycleSubsBtn, R.id.playBtn,
-                R.id.cycleDecoderBtn, R.id.cycleSpeedBtn, R.id.cycleRotateBtn) + trailingButtons).toTypedArray()
+                R.id.cycleDecoderBtn, R.id.cycleSpeedBtn, R.id.cycleRotateBtn, R.id.cycleFitBtn) + trailingButtons).toTypedArray()
 
         val shouldUseAudioUI = isPlayingAudioOnly()
         if (shouldUseAudioUI == useAudioUI)
