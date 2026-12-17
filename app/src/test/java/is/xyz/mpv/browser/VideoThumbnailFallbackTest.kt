@@ -1,6 +1,7 @@
 package `is`.xyz.mpv.browser
 
 import com.sun.net.httpserver.HttpServer
+import `is`.xyz.mpv.browser.cache.VideoDurationCache
 import `is`.xyz.mpv.browser.discovery.NoopMdnsDiscoverer
 import `is`.xyz.mpv.browser.discovery.SmbDiscovery
 import `is`.xyz.mpv.browser.discovery.SmbDiscoveryConfig
@@ -476,5 +477,163 @@ class VideoThumbnailFallbackTest {
         assertNotNull(afterRefresh)
         assertEquals("OK-PERM-INVALIDATED", String(afterRefresh!!.second))
         assertEquals(2, calls.get())
+    }
+
+    @Test
+    fun secondaryPreviewFrameFailureDoesNotSuppressRestingThumbOrOtherPreviews() = runBlocking {
+        var succeedAll = false
+        val generator = object : VideoThumbnailGenerator {
+            override suspend fun generateJpeg(
+                target: PlaybackTarget,
+                maxWidth: Int,
+                maxHeight: Int,
+                cancelFlag: AtomicBoolean,
+            ): ByteArray? = generateJpeg(target, maxWidth, maxHeight, ThumbnailRef.VideoFrame.DEFAULT_SEEK_FRACTION, cancelFlag)
+
+            override suspend fun generateJpeg(
+                target: PlaybackTarget,
+                maxWidth: Int,
+                maxHeight: Int,
+                seekFraction: Float,
+                cancelFlag: AtomicBoolean,
+            ): ByteArray? {
+                if (!succeedAll && seekFraction >= 0.80f) return null
+                return "FRAME-${(seekFraction * 100).toInt()}".toByteArray()
+            }
+        }
+        val failureStore = InMemoryKeyValueStore()
+        val diskDir = tmp.newFolder("thumbs-secondary-frame-fail")
+        val loader = ThumbnailLoader(
+            fetcher = ThumbnailFetcher(SmbClient()) { null },
+            diskCacheDir = diskDir,
+            videoGenerator = generator,
+            failureStore = failureStore,
+        )
+
+        val item = BrowseItem(
+            id = "v-sec",
+            name = "vid.mkv",
+            kind = ItemKind.VIDEO,
+            playbackTarget = PlaybackTarget.DirectUrl("http://127.0.0.1/vid.mkv", "vid.mkv"),
+        )
+        val frames = item.previewVideoThumbnails()
+        val frame10 = frames[0]
+        val frame28 = frames[1]
+        val frame46 = frames[2]
+        val frame64 = frames[3]
+        val frame82 = frames[4]
+
+        assertTrue(loader.generateVideoFrameToDisk(frame10, AtomicBoolean(false)))
+        assertTrue(loader.generateVideoFrameToDisk(frame28, AtomicBoolean(false)))
+        assertEquals(false, loader.generateVideoFrameToDisk(frame82, AtomicBoolean(false)))
+
+        assertTrue(loader.isVideoFrameSuppressed(frame82))
+        assertEquals(false, loader.isVideoFrameSuppressed(frame10))
+        assertEquals(false, loader.isVideoFrameSuppressed(frame28))
+        assertEquals(false, loader.isVideoFrameSuppressed(frame46))
+        assertEquals(false, loader.isVideoFrameSuppressed(frame64))
+
+        assertTrue(loader.generateVideoFrameToDisk(frame46, AtomicBoolean(false)))
+        val resting = loader.resolveBytes(null, item.fallbackVideoThumbnail())
+        assertNotNull(resting)
+        assertEquals("FRAME-10", String(resting!!.second))
+
+        val reloaded = ThumbnailLoader(
+            fetcher = ThumbnailFetcher(SmbClient()) { null },
+            diskCacheDir = diskDir,
+            videoGenerator = generator,
+            failureStore = failureStore,
+        )
+        assertTrue(reloaded.isVideoFrameSuppressed(frame82))
+        assertEquals(false, reloaded.isVideoFrameSuppressed(frame10))
+        assertEquals(false, reloaded.isVideoFrameSuppressed(frame64))
+
+        succeedAll = true
+        reloaded.invalidateRefs(item.allThumbnailRefs())
+        assertEquals(false, reloaded.isVideoFrameSuppressed(frame82))
+        assertTrue(reloaded.generateVideoFrameToDisk(frame82, AtomicBoolean(false)))
+    }
+
+    @Test
+    fun stalePersistedTargetFailureSelfHealsWhenDefaultFrameIsCachedOnDisk() = runBlocking {
+        val target = PlaybackTarget.DirectUrl("http://127.0.0.1/healed.mkv", "healed.mkv")
+        val item = BrowseItem(
+            id = "v-heal",
+            name = "healed.mkv",
+            kind = ItemKind.VIDEO,
+            playbackTarget = target,
+        )
+        val fallback = item.fallbackVideoThumbnail()!!
+        val fetcher = ThumbnailFetcher(SmbClient()) { null }
+        val failureStore = InMemoryKeyValueStore()
+        failureStore.putString("vfail:${VideoDurationCache.keyOf(target)}", "1")
+        val diskDir = tmp.newFolder("thumbs-self-heal")
+
+        val seedLoader = ThumbnailLoader(fetcher = fetcher, diskCacheDir = diskDir)
+        seedLoader.diskCache.put(fetcher.cacheKey(fallback), "CACHED-DEFAULT".toByteArray())
+
+        val loader = ThumbnailLoader(
+            fetcher = fetcher,
+            diskCacheDir = diskDir,
+            videoGenerator = object : VideoThumbnailGenerator {
+                override suspend fun generateJpeg(
+                    target: PlaybackTarget,
+                    maxWidth: Int,
+                    maxHeight: Int,
+                    cancelFlag: AtomicBoolean,
+                ): ByteArray? = null
+            },
+            failureStore = failureStore,
+        )
+        assertTrue(loader.isVideoFrameSuppressed(fallback))
+
+        val resolved = loader.resolveDecoded(null, fallback) { String(it) }
+        assertNotNull(resolved)
+        assertEquals("CACHED-DEFAULT", resolved!!.second)
+        assertEquals(false, loader.isVideoFrameSuppressed(fallback))
+        assertNull(failureStore.getString("vfail:${VideoDurationCache.keyOf(target)}"))
+    }
+
+    @Test
+    fun corruptPrimaryThumbnailFallsBackToVideoFrameAndEvictsBadDiskEntry() = runBlocking {
+        val target = PlaybackTarget.DirectUrl("http://127.0.0.1/corrupt.mkv", "corrupt.mkv")
+        val primary = ThumbnailRef.HttpUrl("http://127.0.0.1/corrupt.jpg")
+        val fallback = ThumbnailRef.VideoFrame(target)
+        val fetcher = ThumbnailFetcher(SmbClient()) { null }
+        val primaryKey = fetcher.cacheKey(primary)
+        val genCalls = AtomicInteger(0)
+
+        val loader = ThumbnailLoader(
+            fetcher = fetcher,
+            diskCacheDir = tmp.newFolder("thumbs-corrupt-primary"),
+            videoGenerator = object : VideoThumbnailGenerator {
+                override suspend fun generateJpeg(
+                    target: PlaybackTarget,
+                    maxWidth: Int,
+                    maxHeight: Int,
+                    cancelFlag: AtomicBoolean,
+                ): ByteArray {
+                    genCalls.incrementAndGet()
+                    return "VALID-VIDEO-FRAME".toByteArray()
+                }
+            },
+        )
+        loader.diskCache.put(primaryKey, "CORRUPT-IMAGE".toByteArray())
+
+        val first = loader.resolveDecoded(primary, fallback) { bytes ->
+            String(bytes).takeIf { it.startsWith("VALID-") }
+        }
+        assertNotNull(first)
+        assertEquals(fetcher.cacheKey(fallback), first!!.first)
+        assertEquals("VALID-VIDEO-FRAME", first.second)
+        assertEquals(false, loader.diskCache.contains(primaryKey))
+        assertEquals(1, genCalls.get())
+
+        val second = loader.resolveDecoded(primary, fallback) { bytes ->
+            String(bytes).takeIf { it.startsWith("VALID-") }
+        }
+        assertNotNull(second)
+        assertEquals("VALID-VIDEO-FRAME", second!!.second)
+        assertEquals(1, genCalls.get())
     }
 }

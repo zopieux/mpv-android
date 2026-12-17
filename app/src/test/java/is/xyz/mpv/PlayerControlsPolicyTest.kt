@@ -93,19 +93,67 @@ class PlayerControlsPolicyTest {
     }
 
     @Test
-    fun videoFitModeCyclesGravityAndResolvesFromMpvProperties() {
-        assertEquals(VideoFitMode.NORMAL, VideoFitMode.fromMpvProperties(null, null, null))
-        assertEquals(VideoFitMode.NORMAL, VideoFitMode.fromMpvProperties(0.2, -1.0, 1.0))
+    fun videoViewportScaleCyclesFitAndZoomWithMutualExclusivity() {
+        val controller = VideoViewportScaleController()
+        assertEquals(VideoViewportScale.Normal, controller.state)
 
-        assertEquals(VideoFitMode.COVER_START, VideoFitMode.nextFromMpvProperties(0.0, 0.0, 0.0))
-        assertEquals(VideoFitMode.COVER_CENTER, VideoFitMode.nextFromMpvProperties(1.0, -1.0, -1.0))
-        assertEquals(VideoFitMode.COVER_END, VideoFitMode.nextFromMpvProperties(1.0, 0.0, 0.0))
-        assertEquals(VideoFitMode.NORMAL, VideoFitMode.nextFromMpvProperties(1.0, 1.0, 1.0))
+        assertEquals(VideoFitMode.COVER_START, controller.cycleFit())
+        assertEquals(VideoViewportScale.Fit(VideoFitMode.COVER_START), controller.state)
+        assertEquals(VideoFitMode.COVER_CENTER, controller.cycleFit())
+        assertEquals(VideoFitMode.COVER_END, controller.cycleFit())
+        assertEquals(VideoFitMode.NORMAL, controller.cycleFit())
+        assertEquals(VideoViewportScale.Normal, controller.state)
 
-        assertEquals(VideoFitMode.COVER_START, VideoFitMode.fromMpvProperties(1.0, -1.0, 0.0))
-        assertEquals(VideoFitMode.COVER_START, VideoFitMode.fromMpvProperties(1.0, 0.0, -1.0))
-        assertEquals(VideoFitMode.COVER_END, VideoFitMode.fromMpvProperties(1.0, 1.0, 0.0))
-        assertEquals(VideoFitMode.COVER_END, VideoFitMode.fromMpvProperties(1.0, 0.0, 1.0))
-        assertEquals(VideoFitMode.COVER_CENTER, VideoFitMode.fromMpvProperties(1.0, 0.0, 0.0))
+        assertEquals(VideoZoomLevel.STEP_1, controller.cycleZoom())
+        assertEquals(0.25, controller.state.panscan, 0.001)
+        assertEquals(VideoZoomLevel.STEP_2, controller.cycleZoom())
+        assertEquals(0.50, controller.state.panscan, 0.001)
+        assertEquals(VideoZoomLevel.STEP_3, controller.cycleZoom())
+        assertEquals(0.75, controller.state.panscan, 0.001)
+        assertEquals(VideoZoomLevel.COVER, controller.cycleZoom())
+        assertEquals(1.00, controller.state.panscan, 0.001)
+        assertEquals(VideoZoomLevel.FIT, controller.cycleZoom())
+        assertEquals(VideoViewportScale.Normal, controller.state)
+
+        assertEquals(VideoFitMode.COVER_START, controller.cycleFit())
+        assertEquals(VideoFitMode.COVER_CENTER, controller.cycleFit())
+        assertEquals(VideoZoomLevel.STEP_1, controller.cycleZoom())
+        assertEquals(VideoViewportScale.Zoom(VideoZoomLevel.STEP_1), controller.state)
+        assertEquals(VideoFitMode.COVER_START, controller.cycleFit())
+        assertEquals(VideoViewportScale.Fit(VideoFitMode.COVER_START), controller.state)
+
+        assertEquals(VideoViewportScale.Normal, controller.set(VideoViewportScale.Fit(VideoFitMode.NORMAL)))
+        assertEquals(VideoViewportScale.Normal, controller.set(VideoViewportScale.Zoom(VideoZoomLevel.FIT)))
+
+        assertEquals(
+            VideoViewportScale.Fit(VideoFitMode.COVER_CENTER),
+            controller.set(VideoViewportScale.Fit(VideoFitMode.COVER_CENTER)),
+        )
+        assertEquals(VideoFitMode.COVER_END, controller.cycleFit())
+
+        assertEquals(
+            VideoViewportScale.Zoom(VideoZoomLevel.STEP_2),
+            controller.set(VideoViewportScale.Zoom(VideoZoomLevel.STEP_2)),
+        )
+        assertEquals(VideoZoomLevel.STEP_3, controller.cycleZoom())
+
+        assertEquals(VideoViewportScale.Normal, controller.reset())
+        assertEquals(VideoViewportScale.Normal, controller.state)
+    }
+
+    @Test
+    fun videoViewportPolicyAdaptsToAspectMatchAndRotation() {
+        assertEquals(false, VideoViewportPolicy.isAspectFillUseful(null, 1920, 1080))
+        assertEquals(false, VideoViewportPolicy.isAspectFillUseful(16.0 / 9.0, 0, 1080))
+        assertEquals(false, VideoViewportPolicy.isAspectFillUseful(16.0 / 9.0, 1920, 1080))
+        assertEquals(false, VideoViewportPolicy.isAspectFillUseful(854.0 / 480.0, 1920, 1080))
+
+        // Unrotated 9:16 on 16:9 has large black bars -> useful; rotated 90deg -> 16:9 matches -> not useful.
+        assertEquals(true, VideoViewportPolicy.isAspectFillUseful(9.0 / 16.0, 1920, 1080))
+        assertEquals(false, VideoViewportPolicy.isAspectFillUseful(16.0 / 9.0, 1920, 1080))
+
+        assertEquals(true, VideoViewportPolicy.isAspectFillUseful(4.0 / 3.0, 1920, 1080))
+        assertEquals(true, VideoViewportPolicy.isAspectFillUseful(21.0 / 9.0, 1920, 1080))
+        assertEquals(true, VideoViewportPolicy.isAspectFillUseful(16.0 / 9.0, 2400, 1080))
     }
 }

@@ -1,7 +1,6 @@
 package `is`.xyz.mpv
 
 import androidx.annotation.StringRes
-import kotlin.math.abs
 
 enum class BackPressAction {
     SHOW_UNLOCK,
@@ -84,29 +83,101 @@ enum class VideoFitMode(
     COVER_END(1.0, 1.0, R.string.fit_mode_cover_end),
     ;
 
-    fun next(): VideoFitMode {
-        val all = entries
-        return all[(ordinal + 1) % all.size]
+    fun next(): VideoFitMode = entries[(ordinal + 1) % entries.size]
+}
+
+enum class VideoZoomLevel(
+    val panscan: Double,
+    @get:StringRes val labelRes: Int,
+) {
+    FIT(0.0, R.string.zoom_mode_normal),
+    STEP_1(0.25, R.string.zoom_mode_25),
+    STEP_2(0.50, R.string.zoom_mode_50),
+    STEP_3(0.75, R.string.zoom_mode_75),
+    COVER(1.0, R.string.zoom_mode_100),
+    ;
+
+    fun next(): VideoZoomLevel = entries[(ordinal + 1) % entries.size]
+}
+
+sealed interface VideoViewportScale {
+    val panscan: Double
+    val align: Double
+    @get:StringRes val labelRes: Int
+
+    fun normalized(): VideoViewportScale = when (this) {
+        is Fit -> if (mode == VideoFitMode.NORMAL) Normal else this
+        is Zoom -> if (level == VideoZoomLevel.FIT) Normal else this
+        Normal -> Normal
     }
 
-    companion object {
-        private const val PANSCAN_ACTIVE_THRESHOLD = 0.5
-        private const val ALIGN_EDGE_THRESHOLD = 0.5
+    data object Normal : VideoViewportScale {
+        override val panscan: Double = 0.0
+        override val align: Double = 0.0
+        override val labelRes: Int = R.string.fit_mode_normal
+    }
 
-        fun fromMpvProperties(panscan: Double?, alignX: Double?, alignY: Double?): VideoFitMode {
-            if ((panscan ?: 0.0) < PANSCAN_ACTIVE_THRESHOLD) return NORMAL
-            // Non-overflowing axis has zero slack in mpv, so the non-zero align axis identifies gravity.
-            val align = alignX?.takeIf { abs(it) >= ALIGN_EDGE_THRESHOLD }
-                ?: alignY?.takeIf { abs(it) >= ALIGN_EDGE_THRESHOLD }
-                ?: 0.0
-            return when {
-                align <= -ALIGN_EDGE_THRESHOLD -> COVER_START
-                align >= ALIGN_EDGE_THRESHOLD -> COVER_END
-                else -> COVER_CENTER
-            }
+    data class Fit(val mode: VideoFitMode) : VideoViewportScale {
+        override val panscan: Double = mode.panscan
+        override val align: Double = mode.align
+        override val labelRes: Int = mode.labelRes
+    }
+
+    data class Zoom(val level: VideoZoomLevel) : VideoViewportScale {
+        override val panscan: Double = level.panscan
+        override val align: Double = 0.0
+        override val labelRes: Int = level.labelRes
+    }
+}
+
+data class VideoDisplayMode(
+    val rotation: VideoRotation = VideoRotation.NORMAL,
+    val scale: VideoViewportScale = VideoViewportScale.Normal,
+) {
+    val isDefault: Boolean
+        get() = rotation == VideoRotation.NORMAL && scale == VideoViewportScale.Normal
+}
+
+class VideoViewportScaleController {
+    @Volatile
+    var state: VideoViewportScale = VideoViewportScale.Normal
+        private set
+
+    fun set(scale: VideoViewportScale): VideoViewportScale {
+        state = scale.normalized()
+        return state
+    }
+
+    fun cycleFit(): VideoFitMode {
+        val next = when (val cur = state) {
+            is VideoViewportScale.Fit -> cur.mode.next()
+            VideoViewportScale.Normal, is VideoViewportScale.Zoom -> VideoFitMode.COVER_START
         }
+        set(VideoViewportScale.Fit(next))
+        return next
+    }
 
-        fun nextFromMpvProperties(panscan: Double?, alignX: Double?, alignY: Double?): VideoFitMode =
-            fromMpvProperties(panscan, alignX, alignY).next()
+    fun cycleZoom(): VideoZoomLevel {
+        val next = when (val cur = state) {
+            is VideoViewportScale.Zoom -> cur.level.next()
+            VideoViewportScale.Normal, is VideoViewportScale.Fit -> VideoZoomLevel.STEP_1
+        }
+        set(VideoViewportScale.Zoom(next))
+        return next
+    }
+
+    fun reset(): VideoViewportScale = set(VideoViewportScale.Normal)
+}
+
+object VideoViewportPolicy {
+    const val ASPECT_MATCH_TOLERANCE = 0.02
+    private const val MIN_VALID_ASPECT = 0.001
+
+    fun isAspectFillUseful(videoAspect: Double?, viewportWidth: Int, viewportHeight: Int): Boolean {
+        if (videoAspect == null || !videoAspect.isFinite() || videoAspect <= MIN_VALID_ASPECT) return false
+        if (viewportWidth <= 0 || viewportHeight <= 0) return false
+        val viewportAspect = viewportWidth.toDouble() / viewportHeight.toDouble()
+        val ratio = maxOf(videoAspect / viewportAspect, viewportAspect / videoAspect)
+        return ratio > 1.0 + ASPECT_MATCH_TOLERANCE
     }
 }

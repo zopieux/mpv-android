@@ -112,6 +112,9 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
     override fun postInitOptions() {
         // we need to call write-watch-later manually
         MPVLib.setOptionString("save-position-on-quit", "no")
+        // Keep watch-later from overwriting display modes managed by VideoDisplayStore.
+        for (opt in arrayOf("video-rotate", "panscan", "video-align-x", "video-align-y"))
+            MPVLib.setOptionString("watch-later-options-remove", opt)
     }
 
     fun onPointerEvent(event: MotionEvent): Boolean {
@@ -361,17 +364,11 @@ internal class MPVView(context: Context, attrs: AttributeSet) : BaseMPVView(cont
     fun nextVideoRotate(): VideoRotation =
         VideoRotation.nextFromMpvProperty(MPVLib.getPropertyString("video-rotate"))
 
-    fun setVideoFitMode(mode: VideoFitMode) {
-        MPVLib.setPropertyDouble("panscan", mode.panscan)
-        MPVLib.setPropertyDouble("video-align-x", mode.align)
-        MPVLib.setPropertyDouble("video-align-y", mode.align)
+    fun setVideoViewportScale(scale: VideoViewportScale) {
+        MPVLib.setPropertyDouble("panscan", scale.panscan)
+        MPVLib.setPropertyDouble("video-align-x", scale.align)
+        MPVLib.setPropertyDouble("video-align-y", scale.align)
     }
-
-    fun nextVideoFitMode(): VideoFitMode = VideoFitMode.nextFromMpvProperties(
-        MPVLib.getPropertyDouble("panscan"),
-        MPVLib.getPropertyDouble("video-align-x"),
-        MPVLib.getPropertyDouble("video-align-y"),
-    )
 
     fun getRepeat(): Int {
         return when (MPVLib.getPropertyString("loop-playlist") +

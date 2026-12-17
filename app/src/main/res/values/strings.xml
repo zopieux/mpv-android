@@ -65,6 +65,12 @@
     <string name="fit_mode_cover_start">Fit: Cover (start)</string>
     <string name="fit_mode_cover_center">Fit: Cover (center)</string>
     <string name="fit_mode_cover_end">Fit: Cover (end)</string>
+    <string name="zoom_video">Zoom video</string>
+    <string name="zoom_mode_normal">Zoom: Normal</string>
+    <string name="zoom_mode_25">Zoom: 25%</string>
+    <string name="zoom_mode_50">Zoom: 50%</string>
+    <string name="zoom_mode_75">Zoom: 75%</string>
+    <string name="zoom_mode_100">Zoom: 100%</string>
     <string name="open_external_audio">Open external audio…</string>
     <string name="open_external_sub">Open external subtitle…</string>
     <string name="advanced_menu">Advanced…</string>
@@ -274,7 +280,7 @@
 
     <!-- Browser settings -->
     <string name="pref_header_browser">File browser</string>
-    <string name="pref_header_browser_summary">Manage browser layout, saved sorting, rotations, and SMB credentials</string>
+    <string name="pref_header_browser_summary">Manage browser layout, saved sorting, video modes, and SMB credentials</string>
     <string name="pref_browser_ui_mode_title">Browser interface mode</string>
     <string name="pref_sync_device_name_title">Sync Play device name</string>
     <string name="pref_sync_device_name_default">Default (%1$s)</string>
@@ -282,13 +288,13 @@
     <string name="pref_browser_saved_sorts_summary">View or forget per-folder sort orders</string>
     <string name="pref_browser_smb_creds_title">Saved SMB credentials</string>
     <string name="pref_browser_smb_creds_summary">View or forget saved SMB logins</string>
-    <string name="pref_browser_saved_rotations_title">Saved video rotations</string>
-    <string name="pref_browser_saved_rotations_summary">View or forget per-video rotation overrides</string>
+    <string name="pref_browser_saved_video_modes_title">Saved video modes</string>
+    <string name="pref_browser_saved_video_modes_summary">View or forget per-video rotation, fit, and zoom overrides</string>
     <string name="pref_browser_forget_all">Forget all</string>
     <string name="pref_browser_forget_confirm_title">Forget entry?</string>
     <string name="pref_browser_forget_confirm_msg">Remove saved setting for \"%1$s\"?</string>
     <string name="pref_browser_forget_all_confirm_msg">Remove all saved entries in this list?</string>
     <string name="pref_browser_empty_sorts">No saved folder sort preferences.</string>
     <string name="pref_browser_empty_creds">No saved SMB credentials.</string>
-    <string name="pref_browser_empty_rotations">No saved video rotations.</string>
+    <string name="pref_browser_empty_video_modes">No saved video modes.</string>
 </resources>

@@ -18,7 +18,7 @@ import `is`.xyz.mpv.browser.prefs.FavoritesStore
 import `is`.xyz.mpv.browser.prefs.FolderSortStore
 import `is`.xyz.mpv.browser.prefs.SharedPreferencesKeyValueStore
 import `is`.xyz.mpv.browser.prefs.SmbCredentialStore
-import `is`.xyz.mpv.browser.prefs.VideoRotationStore
+import `is`.xyz.mpv.browser.prefs.VideoDisplayStore
 import `is`.xyz.mpv.browser.smb.SmbClient
 import `is`.xyz.mpv.browser.smb.SmbHttpProxy
 import `is`.xyz.mpv.browser.ui.BrowserWorkCoordinator
@@ -51,7 +51,7 @@ object BrowserServices {
         private set
     lateinit var favoritesStore: FavoritesStore
         private set
-    lateinit var videoRotationStore: VideoRotationStore
+    lateinit var videoDisplayStore: VideoDisplayStore
         private set
     lateinit var upnpClient: UpnpClient
         private set
@@ -117,7 +117,7 @@ object BrowserServices {
                 smbCredentialStore.get(server)
             }
             val userDataDb = UserDataDatabase(appCtx)
-            videoRotationStore = VideoRotationStore(SqliteKeyValueStore(userDataDb, "video_rotations"))
+            videoDisplayStore = VideoDisplayStore(SqliteKeyValueStore(userDataDb, "video_display_modes"))
             val metadataDb = BrowserMetadataDatabase(appCtx)
             val durationStore = SqliteKeyValueStore(metadataDb, "video_durations")
             val failureStore = SqliteKeyValueStore(metadataDb, "thumb_failures")

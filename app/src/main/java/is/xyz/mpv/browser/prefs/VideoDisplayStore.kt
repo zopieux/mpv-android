@@ -1,6 +1,10 @@
 package `is`.xyz.mpv.browser.prefs
 
+import `is`.xyz.mpv.VideoDisplayMode
+import `is`.xyz.mpv.VideoFitMode
 import `is`.xyz.mpv.VideoRotation
+import `is`.xyz.mpv.VideoViewportScale
+import `is`.xyz.mpv.VideoZoomLevel
 import `is`.xyz.mpv.browser.model.PlaybackTarget
 import `is`.xyz.mpv.sync.SyncMediaSource
 import java.net.URI
@@ -10,33 +14,51 @@ data class MediaPathIdentity(
     val displayPath: String,
 )
 
-data class SavedVideoRotationEntry(
+data class SavedVideoDisplayEntry(
     val pathKey: String,
     val displayPath: String,
-    val rotation: VideoRotation,
+    val mode: VideoDisplayMode,
 )
 
-class VideoRotationStore(
+class VideoDisplayStore(
     private val store: KeyValueStore,
 ) {
-    fun get(pathKey: String): VideoRotation? = readEntry(pathKey)?.rotation
+    fun get(pathKey: String): VideoDisplayMode? = readEntry(pathKey)?.mode
 
-    fun set(pathKey: String, displayPath: String, rotation: VideoRotation) {
-        if (rotation == VideoRotation.NORMAL) {
+    fun set(pathKey: String, displayPath: String, mode: VideoDisplayMode) {
+        val normalized = mode.copy(scale = mode.scale.normalized())
+        if (normalized.isDefault) {
             forget(pathKey)
             return
         }
         val encoded = KvMapCodec.encode(
-            mapOf(
-                "pathKey" to pathKey,
-                "displayPath" to displayPath,
-                "rotation" to rotation.name,
-            ),
+            buildMap {
+                put("pathKey", pathKey)
+                put("displayPath", displayPath)
+                if (normalized.rotation != VideoRotation.NORMAL) {
+                    put("rotation", normalized.rotation.name)
+                }
+                when (val s = normalized.scale) {
+                    is VideoViewportScale.Fit -> put("fit", s.mode.name)
+                    is VideoViewportScale.Zoom -> put("zoom", s.level.name)
+                    VideoViewportScale.Normal -> Unit
+                }
+            },
         )
         store.putString(KEY_PREFIX + pathKey, encoded)
     }
 
-    fun listEntries(): List<SavedVideoRotationEntry> =
+    fun updateRotation(pathKey: String, displayPath: String, rotation: VideoRotation) {
+        val current = get(pathKey) ?: VideoDisplayMode()
+        set(pathKey, displayPath, current.copy(rotation = rotation))
+    }
+
+    fun updateScale(pathKey: String, displayPath: String, scale: VideoViewportScale) {
+        val current = get(pathKey) ?: VideoDisplayMode()
+        set(pathKey, displayPath, current.copy(scale = scale))
+    }
+
+    fun listEntries(): List<SavedVideoDisplayEntry> =
         store.allKeys()
             .filter { it.startsWith(KEY_PREFIX) }
             .mapNotNull { fullKey -> readEntry(fullKey.removePrefix(KEY_PREFIX)) }
@@ -50,20 +72,34 @@ class VideoRotationStore(
         store.removeAll(store.allKeys().filter { it.startsWith(KEY_PREFIX) })
     }
 
-    private fun readEntry(pathKey: String): SavedVideoRotationEntry? {
+    private fun readEntry(pathKey: String): SavedVideoDisplayEntry? {
         val raw = store.getString(KEY_PREFIX + pathKey) ?: return null
         val fields = KvMapCodec.decode(raw)
-        val rotation = runCatching { VideoRotation.valueOf(fields["rotation"].orEmpty()) }.getOrNull() ?: return null
-        if (rotation == VideoRotation.NORMAL) return null
+        val rotation = fields["rotation"]?.let { name ->
+            runCatching { VideoRotation.valueOf(name) }.getOrNull()
+        } ?: VideoRotation.NORMAL
+        val fit = fields["fit"]?.let { name ->
+            runCatching { VideoFitMode.valueOf(name) }.getOrNull()
+        }?.takeIf { it != VideoFitMode.NORMAL }
+        val zoom = fields["zoom"]?.let { name ->
+            runCatching { VideoZoomLevel.valueOf(name) }.getOrNull()
+        }?.takeIf { it != VideoZoomLevel.FIT }
+        val scale = when {
+            fit != null -> VideoViewportScale.Fit(fit)
+            zoom != null -> VideoViewportScale.Zoom(zoom)
+            else -> VideoViewportScale.Normal
+        }
+        val mode = VideoDisplayMode(rotation, scale)
+        if (mode.isDefault) return null
         val display = fields["displayPath"]?.takeIf { it.isNotBlank() } ?: pathKey
-        return SavedVideoRotationEntry(pathKey, display, rotation)
+        return SavedVideoDisplayEntry(pathKey, display, mode)
     }
 
     companion object {
-        private const val KEY_PREFIX = "rot:"
+        private const val KEY_PREFIX = "mode:"
         private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "::1", "[::1]")
-        const val EXTRA_MEDIA_KEY = "mpv_media_rotation_key"
-        const val EXTRA_MEDIA_DISPLAY_PATH = "mpv_media_rotation_display_path"
+        const val EXTRA_MEDIA_KEY = "mpv_media_display_key"
+        const val EXTRA_MEDIA_DISPLAY_PATH = "mpv_media_display_path"
 
         fun fromPlaybackTarget(
             target: PlaybackTarget,

@@ -4,7 +4,7 @@ import `is`.xyz.mpv.databinding.PlayerBinding
 import `is`.xyz.mpv.MPVLib.MpvEvent
 import `is`.xyz.mpv.browser.BrowserServices
 import `is`.xyz.mpv.browser.prefs.MediaPathIdentity
-import `is`.xyz.mpv.browser.prefs.VideoRotationStore
+import `is`.xyz.mpv.browser.prefs.VideoDisplayStore
 import `is`.xyz.mpv.sync.MpvSyncPlayerBridge
 import `is`.xyz.mpv.sync.SyncMediaSource
 import `is`.xyz.mpv.sync.SyncPlayCoordinator
@@ -89,8 +89,9 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     private val psc = Utils.PlaybackStateCache()
     private val backPressPolicy = PlayerBackPressPolicy()
+    private val viewportScaleController = VideoViewportScaleController()
     @Volatile
-    private var currentRotationIdentity: MediaPathIdentity? = null
+    private var currentMediaIdentity: MediaPathIdentity? = null
     private var mediaSession: MediaSessionCompat? = null
 
     private lateinit var binding: PlayerBinding
@@ -217,6 +218,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             cycleSpeedBtn.setOnClickListener { cycleSpeed() }
             cycleRotateBtn.setOnClickListener { cycleVideoRotate() }
             cycleFitBtn.setOnClickListener { cycleVideoFit() }
+            cycleZoomBtn.setOnClickListener { cycleVideoZoom() }
             lockBtn.setOnClickListener { lockUI() }
             pipBtn.setOnClickListener { goIntoPiP() }
             menuBtn.setOnClickListener { openTopMenu() }
@@ -235,8 +237,14 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             cycleDecoderBtn.setOnLongClickListener { pickDecoder(); true }
             cycleRotateBtn.setOnLongClickListener { resetVideoRotate(); true }
             cycleFitBtn.setOnLongClickListener { resetVideoFit(); true }
+            cycleZoomBtn.setOnLongClickListener { resetVideoZoom(); true }
 
             playbackSeekbar.setOnSeekBarChangeListener(seekBarChangeListener)
+        }
+
+        player.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if ((r - l) != (or - ol) || (b - t) != (ob - ot))
+                updateViewportScaleButtons()
         }
 
         player.setOnTouchListener { _, e ->
@@ -267,6 +275,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         }
     }
 
+    private var mpvInitialized = false
     private var playbackHasStarted = false
     private var onloadCommands = mutableListOf<Array<String>>()
 
@@ -304,6 +313,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             binding.pipBtn.visibility = View.GONE
         if (!hasTouchscreen)
             binding.lockBtn.visibility = View.GONE
+        updateViewportScaleButtons()
 
         if (showMediaTitle)
             binding.controlsTitleGroup.visibility = View.VISIBLE
@@ -326,7 +336,8 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         BrowserServices.init(this)
         player.addObserver(this)
         player.initialize(filesDir.path, cacheDir.path)
-        applySavedVideoRotation(intent, filepath, resetIfUnset = false)
+        mpvInitialized = true
+        applySavedVideoDisplayMode(intent, filepath, resetIfUnset = false)
         player.playFile(filepath)
         attachSyncSession(intent, filepath)
 
@@ -397,6 +408,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
         BrowserServices.syncCoordinator.detachPlayer()
         player.removeObserver(this)
+        mpvInitialized = false
         player.destroy()
         super.onDestroy()
     }
@@ -414,7 +426,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
         if (!activityIsForeground && didResumeBackgroundPlayback) {
             if (this.newIntentReplace) {
-                applySavedVideoRotation(intent, filepath, resetIfUnset = true)
+                applySavedVideoDisplayMode(intent, filepath, resetIfUnset = true)
                 MPVLib.command(arrayOf("loadfile", filepath, "replace"))
                 attachSyncSession(intent, filepath)
                 showToast(getString(R.string.notice_file_play))
@@ -424,7 +436,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             }
             moveTaskToBack(true)
         } else {
-            applySavedVideoRotation(intent, filepath, resetIfUnset = true)
+            applySavedVideoDisplayMode(intent, filepath, resetIfUnset = true)
             MPVLib.command(arrayOf("loadfile", filepath))
             attachSyncSession(intent, filepath)
         }
@@ -1407,31 +1419,36 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         enterPictureInPictureMode()
     }
 
-    private fun resolveRotationIdentity(srcIntent: Intent, filepath: String): MediaPathIdentity? {
-        val key = srcIntent.getStringExtra(VideoRotationStore.EXTRA_MEDIA_KEY)?.takeIf { it.isNotBlank() }
+    private fun resolveMediaIdentity(srcIntent: Intent, filepath: String): MediaPathIdentity? {
+        val key = srcIntent.getStringExtra(VideoDisplayStore.EXTRA_MEDIA_KEY)?.takeIf { it.isNotBlank() }
         if (key != null) {
-            val display = srcIntent.getStringExtra(VideoRotationStore.EXTRA_MEDIA_DISPLAY_PATH)?.takeIf { it.isNotBlank() }
+            val display = srcIntent.getStringExtra(VideoDisplayStore.EXTRA_MEDIA_DISPLAY_PATH)?.takeIf { it.isNotBlank() }
                 ?: srcIntent.getStringExtra("title")?.takeIf { it.isNotBlank() }
                 ?: filepath
             return MediaPathIdentity(key, display)
         }
-        return VideoRotationStore.fromDirectFilepath(filepath, srcIntent.getStringExtra("title"))
+        return VideoDisplayStore.fromDirectFilepath(filepath, srcIntent.getStringExtra("title"))
     }
 
-    private fun applySavedVideoRotation(srcIntent: Intent, filepath: String, resetIfUnset: Boolean) {
-        val identity = resolveRotationIdentity(srcIntent, filepath)
-        currentRotationIdentity = identity
-        val saved = identity?.let { BrowserServices.videoRotationStore.get(it.key) }
-        if (saved != null) {
-            player.setVideoRotate(saved)
-        } else if (resetIfUnset) {
-            player.setVideoRotate(VideoRotation.NORMAL)
+    private fun applySavedVideoDisplayMode(identity: MediaPathIdentity?, resetIfUnset: Boolean) {
+        currentMediaIdentity = identity
+        val target = identity?.let { BrowserServices.videoDisplayStore.get(it.key) } ?: VideoDisplayMode()
+        if (resetIfUnset || target.rotation != VideoRotation.NORMAL) {
+            player.setVideoRotate(target.rotation)
         }
+        val appliedScale = viewportScaleController.set(target.scale)
+        if (resetIfUnset || appliedScale != VideoViewportScale.Normal) {
+            player.setVideoViewportScale(appliedScale)
+        }
+    }
+
+    private fun applySavedVideoDisplayMode(srcIntent: Intent, filepath: String, resetIfUnset: Boolean) {
+        applySavedVideoDisplayMode(resolveMediaIdentity(srcIntent, filepath), resetIfUnset)
     }
 
     private fun applyVideoRotateChoice(rotation: VideoRotation) {
         player.setVideoRotate(rotation)
-        currentRotationIdentity?.let { BrowserServices.videoRotationStore.set(it.key, it.displayPath, rotation) }
+        currentMediaIdentity?.let { BrowserServices.videoDisplayStore.updateRotation(it.key, it.displayPath, rotation) }
         showToast(getString(rotation.labelRes), cancel = true)
     }
 
@@ -1439,14 +1456,52 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
     private fun resetVideoRotate() = applyVideoRotateChoice(VideoRotation.NORMAL)
 
-    private fun applyVideoFitChoice(mode: VideoFitMode) {
-        player.setVideoFitMode(mode)
-        showToast(getString(mode.labelRes), cancel = true)
+    private fun applyViewportScaleChoice(scale: VideoViewportScale, @StringRes toastLabelRes: Int = scale.labelRes) {
+        player.setVideoViewportScale(scale)
+        currentMediaIdentity?.let { BrowserServices.videoDisplayStore.updateScale(it.key, it.displayPath, scale) }
+        showToast(getString(toastLabelRes), cancel = true)
     }
 
-    private fun cycleVideoFit() = applyVideoFitChoice(player.nextVideoFitMode())
+    private fun cycleVideoFit() {
+        val mode = viewportScaleController.cycleFit()
+        applyViewportScaleChoice(viewportScaleController.state, mode.labelRes)
+    }
 
-    private fun resetVideoFit() = applyVideoFitChoice(VideoFitMode.NORMAL)
+    private fun resetVideoFit() {
+        applyViewportScaleChoice(viewportScaleController.reset(), VideoFitMode.NORMAL.labelRes)
+    }
+
+    private fun cycleVideoZoom() {
+        val level = viewportScaleController.cycleZoom()
+        applyViewportScaleChoice(viewportScaleController.state, level.labelRes)
+    }
+
+    private fun resetVideoZoom() {
+        applyViewportScaleChoice(viewportScaleController.reset(), VideoZoomLevel.FIT.labelRes)
+    }
+
+    private fun updateViewportScaleButtons() {
+        val enabled = mpvInitialized && !useAudioUI && VideoViewportPolicy.isAspectFillUseful(
+            player.getVideoAspect(),
+            player.width,
+            player.height,
+        )
+        val tint = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (enabled) R.color.tint_normal else R.color.tint_disabled),
+        )
+        val selectedView = if (btnSelected != -1) dpadButtons().elementAtOrNull(btnSelected) else null
+        for (btn in arrayOf(binding.cycleFitBtn, binding.cycleZoomBtn)) {
+            btn.isEnabled = enabled
+            btn.imageTintList = tint
+        }
+        if (btnSelected != -1) {
+            val remaining = dpadButtons().toList()
+            btnSelected = if (remaining.isEmpty()) -1 else {
+                remaining.indexOf(selectedView).takeIf { it >= 0 } ?: btnSelected.coerceIn(0, remaining.lastIndex)
+            }
+            updateSelectedDpadButton()
+        }
+    }
 
     private fun lockUI() {
         lockedUI = true
@@ -1723,6 +1778,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         updateDecoderButton()
         updateSpeedButton()
         updatePlaylistButtons()
+        updateViewportScaleButtons()
         player.loadTracks()
     }
 
@@ -1735,7 +1791,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         val audioButtons = (listOf(R.id.prevBtn, R.id.cycleAudioBtn, R.id.playBtn,
                 R.id.cycleSpeedBtn, R.id.nextBtn) + trailingButtons).toTypedArray()
         val videoButtons = (listOf(R.id.cycleAudioBtn, R.id.cycleSubsBtn, R.id.playBtn,
-                R.id.cycleDecoderBtn, R.id.cycleSpeedBtn, R.id.cycleRotateBtn, R.id.cycleFitBtn) + trailingButtons).toTypedArray()
+                R.id.cycleDecoderBtn, R.id.cycleSpeedBtn, R.id.cycleRotateBtn, R.id.cycleFitBtn, R.id.cycleZoomBtn) + trailingButtons).toTypedArray()
 
         val shouldUseAudioUI = isPlayingAudioOnly()
         if (shouldUseAudioUI == useAudioUI)
@@ -1780,6 +1836,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
 
         // Visibility might have changed, so update
         updatePlaylistButtons()
+        updateViewportScaleButtons()
     }
 
     private fun updateScreenBrightness() {
@@ -2025,6 +2082,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
             "video-params/aspect", "video-params/rotate" -> {
                 updateOrientation()
                 updatePiPParams()
+                updateViewportScaleButtons()
             }
         }
     }
@@ -2121,10 +2179,7 @@ class MPVActivity : AppCompatActivity(), MPVLib.EventObserver, TouchGesturesObse
         if (eventId == MpvEvent.MPV_EVENT_START_FILE) {
             if (playbackHasStarted && (MPVLib.getPropertyInt("playlist-count") ?: 1) > 1) {
                 val path = MPVLib.getPropertyString("path")
-                val nextIdentity = path?.let { VideoRotationStore.fromDirectFilepath(it) }
-                currentRotationIdentity = nextIdentity
-                val saved = nextIdentity?.let { BrowserServices.videoRotationStore.get(it.key) }
-                player.setVideoRotate(saved ?: VideoRotation.NORMAL)
+                applySavedVideoDisplayMode(path?.let { VideoDisplayStore.fromDirectFilepath(it) }, resetIfUnset = true)
             }
             val cmds = onloadCommands.toTypedArray()
             onloadCommands.clear()

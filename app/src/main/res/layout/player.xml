@@ -204,6 +204,15 @@
                         app:tint="@color/tint_normal" />
 
                     <ImageButton
+                        android:id="@+id/cycleZoomBtn"
+                        style="?buttonBarButtonStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:contentDescription="@string/zoom_video"
+                        app:srcCompat="@drawable/ic_zoom_in_24dp"
+                        app:tint="@color/tint_normal" />
+
+                    <ImageButton
                         android:id="@+id/lockBtn"
                         style="?buttonBarButtonStyle"
                         android:layout_width="wrap_content"

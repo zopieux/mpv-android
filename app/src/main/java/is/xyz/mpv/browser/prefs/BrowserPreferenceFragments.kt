@@ -7,6 +7,8 @@ import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import `is`.xyz.mpv.R
+import `is`.xyz.mpv.VideoRotation
+import `is`.xyz.mpv.VideoViewportScale
 import `is`.xyz.mpv.browser.BrowserServices
 import `is`.xyz.mpv.browser.model.BrowseLocation
 import `is`.xyz.mpv.browser.ui.labelRes
@@ -122,20 +124,24 @@ class SavedSortPreference : ForgettableEntriesPreference() {
     }
 }
 
-class SavedVideoRotationsPreference : ForgettableEntriesPreference() {
-    override val emptyTitleRes: Int get() = R.string.pref_browser_empty_rotations
+class SavedVideoModesPreference : ForgettableEntriesPreference() {
+    override val emptyTitleRes: Int get() = R.string.pref_browser_empty_video_modes
 
     override fun loadRows(): List<EntryRow> =
-        BrowserServices.videoRotationStore.listEntries().map { entry ->
-            EntryRow(entry.pathKey, entry.displayPath, getString(entry.rotation.labelRes))
+        BrowserServices.videoDisplayStore.listEntries().map { entry ->
+            val parts = buildList {
+                if (entry.mode.rotation != VideoRotation.NORMAL) add(getString(entry.mode.rotation.labelRes))
+                if (entry.mode.scale != VideoViewportScale.Normal) add(getString(entry.mode.scale.labelRes))
+            }
+            EntryRow(entry.pathKey, entry.displayPath, parts.joinToString(" · "))
         }
 
     override fun onForgetOne(key: String) {
-        BrowserServices.videoRotationStore.forget(key)
+        BrowserServices.videoDisplayStore.forget(key)
     }
 
     override fun onForgetAll() {
-        BrowserServices.videoRotationStore.forgetAll()
+        BrowserServices.videoDisplayStore.forgetAll()
     }
 }
 
